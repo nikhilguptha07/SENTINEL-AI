@@ -30,6 +30,27 @@ export interface ServiceCallResult<T> {
 }
 
 /**
+ * Construct a backend-contract-valid analysis payload (docs/API_CONTRACT.md).
+ * Ensures `max_recalled_memories` stays within [1, 20] and `include_reflect` is false when memory is OFF.
+ */
+export function buildAnalyzeIncidentPayload({
+  memoryEnabled,
+  includeReflect = memoryEnabled,
+  maxRecalledMemories = 5,
+}: {
+  memoryEnabled: boolean;
+  includeReflect?: boolean;
+  maxRecalledMemories?: number;
+}): AnalyzeIncidentRequest {
+  const boundedMax = Math.min(20, Math.max(1, Math.trunc(maxRecalledMemories)));
+  return {
+    memory_enabled: memoryEnabled,
+    include_reflect: memoryEnabled ? includeReflect : false,
+    max_recalled_memories: boundedMax,
+  };
+}
+
+/**
  * Coordinates switching cleanly between the live FastAPI backend and the mock API adapter.
  * In `auto` mode, probes the live backend first and falls back to the mock adapter only if
  * the backend is unreachable or returns a 404/501 stub error while Venky implements endpoints.

@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, CheckCircle2, Lock, Shield, ShieldAlert, Sparkles } from "lucide-react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { SecureGatewayCanvas, type GatewayAuthState } from "@/animations/gateway/SecureGatewayCanvas";
 import { AdaptiveCanvas } from "@/components/shared/AdaptiveCanvas";
 import { BrandMarkStatic } from "@/components/shared/BrandMarkStatic";
@@ -8,7 +8,11 @@ import { StatusIndicator } from "@/components/shared/StatusIndicator";
 import { ThemeToggle } from "@/components/shared/ThemeToggle";
 import { Alert, Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input } from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
-import { getPublicConfigSummary, isMockFallbackAllowed } from "@/lib/supabase";
+import {
+  getPublicConfigSummary,
+  isDemoAuthAllowed,
+  sanitizeRedirectPath,
+} from "@/lib/supabase";
 import { soundEngine } from "@/services/soundEngine";
 
 const STATE_LABELS: Record<GatewayAuthState, { label: string; tone: "online" | "warning" | "critical" | "offline" }> = {
@@ -56,27 +60,43 @@ function GatewayFallback2D({ authState }: { authState: GatewayAuthState }) {
  */
 export function AuthPage() {
   const navigate = useNavigate();
-  const { user, signInWithEmail, signUpWithEmail, continueInDemoMode, signOut, authError } =
+  const [searchParams] = useSearchParams();
+  const redirectTarget = sanitizeRedirectPath(searchParams.get("redirect"), "/dashboard");
+  const { user, signInWithEmail, signUpWithEmail, continueInDemoMode, signOut, authError, sessionExpired } =
     useSentinelStore();
 
+  const isExpiredRedirect = searchParams.get("reason") === "session_expired" || sessionExpired;
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("Elena Vance");
   const [role, setRole] = useState<"Security Analyst" | "Admin">("Security Analyst");
-  const [authState, setAuthState] = useState<GatewayAuthState>(user ? "success" : "idle");
+  const [authState, setAuthState] = useState<GatewayAuthState>(
+    user ? "success" : isExpiredRedirect ? "expired" : "idle",
+  );
   const [localError, setLocalError] = useState<string | null>(null);
+  const navTimerRef = useRef<number | null>(null);
+  const demoVerifyTimerRef = useRef<number | null>(null);
 
   const publicConfig = getPublicConfigSummary();
-  const mockAllowed = isMockFallbackAllowed();
+  const demoAuthAllowed = isDemoAuthAllowed();
 
   useEffect(() => {
-    if (user && authState === "idle") {
+    return () => {
+      if (navTimerRef.current) window.clearTimeout(navTimerRef.current);
+      if (demoVerifyTimerRef.current) window.clearTimeout(demoVerifyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (user && (authState === "idle" || authState === "expired")) {
       setAuthState("success");
     } else if (!user && authState === "success") {
-      setAuthState("idle");
+      setAuthState(isExpiredRedirect ? "expired" : "idle");
+    } else if (!user && isExpiredRedirect && authState === "idle") {
+      setAuthState("expired");
     }
-  }, [authState, user]);
+  }, [authState, isExpiredRedirect, user]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -99,7 +119,10 @@ export function AuthPage() {
     if (ok) {
       setAuthState("success");
       soundEngine.play("authSuccess");
-      window.setTimeout(() => navigate("/dashboard"), 950);
+      navTimerRef.current = window.setTimeout(
+        () => navigate(redirectTarget, { replace: true }),
+        950,
+      );
     } else {
       setAuthState("failed");
       soundEngine.play("authFailure");
@@ -113,11 +136,19 @@ export function AuthPage() {
       role === "Admin"
         ? "admin.ops@sentinel-ai.local"
         : "analyst.ops@sentinel-ai.local";
-    continueInDemoMode(demoEmail);
-    window.setTimeout(() => {
+    const ok = continueInDemoMode(demoEmail, role);
+    if (!ok) {
+      setAuthState("failed");
+      soundEngine.play("authFailure");
+      return;
+    }
+    demoVerifyTimerRef.current = window.setTimeout(() => {
       setAuthState("success");
       soundEngine.play("authSuccess");
-      window.setTimeout(() => navigate("/dashboard"), 750);
+      navTimerRef.current = window.setTimeout(
+        () => navigate(redirectTarget, { replace: true }),
+        750,
+      );
     }, 320);
   };
 
@@ -208,7 +239,7 @@ export function AuthPage() {
                     Organization: {user.organizationName} · Mode: {user.authSource}
                   </p>
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" onClick={() => navigate("/dashboard")}>
+                    <Button size="sm" onClick={() => navigate(redirectTarget)}>
                       Open console
                     </Button>
                     <Button size="sm" variant="outline" onClick={() => void signOut()}>
@@ -299,7 +330,7 @@ export function AuthPage() {
                 </Button>
               </form>
 
-              {mockAllowed ? (
+              {demoAuthAllowed ? (
                 <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-secondary">Local Demo Access (Explicit Mock)</span>

@@ -10,6 +10,7 @@ import {
 import { EmptyState } from "@/components/common/EmptyState";
 import { SeverityBadge, StatusBadge } from "@/components/common/SeverityBadge";
 import { EvidenceCard } from "@/components/shared/EvidenceCard";
+import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
 import {
   Alert,
   Badge,
@@ -73,11 +74,14 @@ export function IncidentAnalysisPage() {
               loading={actionLoading}
               onClick={() =>
                 selectedIncidentId &&
-                void runAnalysis(selectedIncidentId, {
-                  memory_enabled: true,
-                  include_reflect: true,
-                  max_recalled_memories: 5,
-                })
+                void runAnalysis(
+                  selectedIncidentId,
+                  buildAnalyzeIncidentPayload({
+                    memoryEnabled: true,
+                    includeReflect: true,
+                    maxRecalledMemories: 5,
+                  }),
+                )
               }
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
@@ -90,11 +94,12 @@ export function IncidentAnalysisPage() {
               loading={actionLoading}
               onClick={() =>
                 selectedIncidentId &&
-                void runAnalysis(selectedIncidentId, {
-                  memory_enabled: false,
-                  include_reflect: false,
-                  max_recalled_memories: 0,
-                })
+                void runAnalysis(
+                  selectedIncidentId,
+                  buildAnalyzeIncidentPayload({
+                    memoryEnabled: false,
+                  }),
+                )
               }
             >
               <span>Run Stateless (OFF)</span>

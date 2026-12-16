@@ -2,6 +2,7 @@ import { lazy, Suspense, type ComponentType } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "@/components/layout/AppShell";
 import { SceneLoader } from "@/components/shared/SceneLoader";
+import { ProtectedRoute } from "@/features/authentication";
 import { LandingPage } from "@/features/landing";
 
 const OverviewPage = lazy(() =>
@@ -60,11 +61,13 @@ function RouteLoadingFallback() {
 
 function ConsoleView({ Component }: { Component: ComponentType }) {
   return (
-    <AppShell>
-      <Suspense fallback={<RouteLoadingFallback />}>
-        <Component />
-      </Suspense>
-    </AppShell>
+    <ProtectedRoute>
+      <AppShell>
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <Component />
+        </Suspense>
+      </AppShell>
+    </ProtectedRoute>
   );
 }
 

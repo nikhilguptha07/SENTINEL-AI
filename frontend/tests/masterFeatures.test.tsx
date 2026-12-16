@@ -29,11 +29,10 @@ describe("SENTINEL AI Master Frontend Features & Safeguards", () => {
     expect(html).not.toContain("DEVELOPMENT-ONLY VISUAL REVIEW SURFACE");
   });
 
-  it("renders Secure Gateway (/auth), Response Center (/response), and Simulation Lab (/simulations)", () => {
-    const shellHtml = renderToStaticMarkup(<App initialPath="/simulations" />);
-    expect(shellHtml).toContain("Simulation Lab");
-    expect(shellHtml).toContain("Response Center");
-    expect(shellHtml).toContain("Secure Gateway");
+  it("protects unauthenticated console routes and renders Auth, Response Center, and Simulation Lab cleanly", () => {
+    // Unauthenticated access to protected console routes must not expose AppShell
+    const unauthShellHtml = renderToStaticMarkup(<App initialPath="/simulations" />);
+    expect(unauthShellHtml).toBe("");
 
     const authHtml = renderToStaticMarkup(
       <MemoryRouter>

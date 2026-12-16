@@ -22,6 +22,7 @@ import {
   TableRow,
 } from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
+import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
 import { formatTimestamp } from "@/lib/utils";
 import { soundEngine } from "@/services/soundEngine";
 
@@ -134,11 +135,7 @@ export function ResponseCenterPage() {
               loading={actionLoading}
               onClick={() =>
                 selectedIncidentId &&
-                void runAnalysis(selectedIncidentId, {
-                  memory_enabled: true,
-                  include_reflect: true,
-                  max_recalled_memories: 5,
-                })
+                void runAnalysis(selectedIncidentId, buildAnalyzeIncidentPayload({ memoryEnabled: true }))
               }
             >
               Refresh AI Recommendations
@@ -159,11 +156,7 @@ export function ResponseCenterPage() {
             <Button
               onClick={() =>
                 selectedIncidentId &&
-                void runAnalysis(selectedIncidentId, {
-                  memory_enabled: true,
-                  include_reflect: true,
-                  max_recalled_memories: 5,
-                })
+                void runAnalysis(selectedIncidentId, buildAnalyzeIncidentPayload({ memoryEnabled: true }))
               }
             >
               Run Analysis Now

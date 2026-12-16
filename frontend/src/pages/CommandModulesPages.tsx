@@ -30,6 +30,7 @@ import {
   TableRow,
 } from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
+import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
 import { formatTimestamp, shortId } from "@/lib/utils";
 
 export function LiveMonitoringPage() {
@@ -141,11 +142,7 @@ export function AiAnalystPage() {
             loading={actionLoading}
             onClick={() =>
               selectedIncidentId &&
-              void runAnalysis(selectedIncidentId, {
-                memory_enabled: true,
-                include_reflect: true,
-                max_recalled_memories: 5,
-              })
+              void runAnalysis(selectedIncidentId, buildAnalyzeIncidentPayload({ memoryEnabled: true }))
             }
           >
             <Sparkles className="h-4 w-4" aria-hidden="true" />

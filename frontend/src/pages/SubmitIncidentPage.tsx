@@ -8,6 +8,7 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
+import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
 import type { EnvironmentName, Severity } from "@/types/api";
 
 export function SubmitIncidentPage() {
@@ -81,11 +82,12 @@ export function SubmitIncidentPage() {
     if (!created) return;
 
     if (autoAnalyze) {
-      await runAnalysis(created.incident_id, {
-        memory_enabled: useMemory,
-        include_reflect: true,
-        max_recalled_memories: 5,
-      });
+      await runAnalysis(
+        created.incident_id,
+        buildAnalyzeIncidentPayload({
+          memoryEnabled: useMemory,
+        }),
+      );
     }
     setActivePage("analysis");
   };
