@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from urllib.parse import urlparse
+
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -51,8 +53,18 @@ MIGRATION_CHECKLIST = [
         "database/migrations/0002_auth_triggers_constraints_and_indexes.sql",
         "is_demo flag, updated_at triggers, cross-org guard, on_auth_user_created, indexes",
     ),
-    ("database/policies/0001_rls_policies.sql", "Enable RLS & baseline tenant policies"),
-    ("database/policies/0002_rls_hardening.sql", "Pin search_path, revoke anon, harden policies"),
+    (
+        "database/migrations/0003_feedback_retention_jobs.sql",
+        "Durable feedback retention jobs table, indexes & consistency trigger",
+    ),
+    (
+        "database/policies/0002_rls_hardening.sql",
+        "Enable RLS on all 7 core tables, pin search_path, revoke anon, harden policies (supersedes 0001_rls_policies.sql)",
+    ),
+    (
+        "database/policies/0003_feedback_retention_jobs_rls.sql",
+        "Enable RLS & service_role/authenticated grants on feedback_retention_jobs",
+    ),
     ("database/seed/0001_demo_org_and_synthetic_incidents.sql", "Optional idempotent synthetic demo seed"),
 ]
 
@@ -60,6 +72,7 @@ MIGRATION_CHECKLIST = [
 @dataclass
 class SupabaseVerificationReport:
     missing_env_vars: list[str] = field(default_factory=list)
+    project_host: str = ""
     url_reachable: bool = False
     anon_auth_accepted: bool = False
     service_auth_accepted: bool = False
@@ -125,6 +138,8 @@ def verify_supabase_live(timeout: float = 10.0) -> SupabaseVerificationReport:
     if not url_ok or not (anon_ok or service_ok):
         return report
 
+    report.project_host = urlparse(url).hostname or ""
+
     with httpx.Client(timeout=timeout) as client:
         # 1. Reachability + Auth health
         auth_apikey = anon_key if anon_ok else service_key
@@ -184,8 +199,17 @@ def verify_supabase_live(timeout: float = 10.0) -> SupabaseVerificationReport:
                         report.tables_verified.append(table)
                     else:
                         report.missing_or_incomplete_tables.append(table)
+                        detail = ""
+                        try:
+                            payload = resp.json()
+                            if isinstance(payload, dict) and (payload.get("code") or payload.get("message")):
+                                code = str(payload.get("code") or "").strip()
+                                msg = str(payload.get("message") or "").strip()
+                                detail = f" ({code}: {msg})" if code else f" ({msg})"
+                        except ValueError:
+                            detail = ""
                         report.failures.append(
-                            f"Table/columns check for '{table}' returned HTTP {resp.status_code}"
+                            f"Table/columns check for '{table}' returned HTTP {resp.status_code}{detail}"
                         )
                 except httpx.HTTPError as exc:
                     report.missing_or_incomplete_tables.append(table)
@@ -264,6 +288,8 @@ def check_supabase(require_live: bool = False, timeout: float = 10.0) -> int:
         return 1 if require_live else 0
 
     print(f"  URL Reachable (/auth/v1/health): {'PASS' if report.url_reachable else 'FAIL'}")
+    if report.project_host:
+        print(f"  Target Project Host:             {report.project_host}")
     if "SUPABASE_ANON_KEY" not in report.missing_env_vars:
         print(f"  Anon Auth (/auth/v1/settings):   {'PASS' if report.anon_auth_accepted else 'FAIL'}")
     if "SUPABASE_SERVICE_ROLE_KEY" not in report.missing_env_vars:

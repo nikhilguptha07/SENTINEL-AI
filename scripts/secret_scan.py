@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,19 +46,101 @@ FORBIDDEN_FRONTEND_KEYS = (
 )
 
 
+def _get_git_tracked_files(root: Path) -> set[str] | None:
+    """Return POSIX relative paths tracked in Git index, or None if Git is unavailable."""
+    try:
+        inside = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
+            return None
+
+        ls_res = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            timeout=10,
+        )
+        if ls_res.returncode != 0:
+            return None
+
+        raw = ls_res.stdout.decode("utf-8", errors="replace")
+        return {entry for entry in raw.split("\0") if entry}
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_git_ignored(root: Path, rel_posix: str) -> bool | None:
+    """Return True if Git confirms ``rel_posix`` is ignored, False if not, None on Git error."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-q", "--", rel_posix],
+            capture_output=True,
+            timeout=10,
+        )
+        if res.returncode == 0:
+            return True
+        if res.returncode == 1:
+            return False
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _check_env_file_policy(root: Path, rel: str, tracked_files: set[str] | None) -> str | None:
+    """Validate non-example .env files against Git tracking and ignore status.
+
+    Fails safely whenever Git is unavailable or cannot confirm the file is both
+    untracked and ignored. Never allows tracked .env files even if in .gitignore.
+    """
+    if tracked_files is None:
+        return f"Forbidden environment file present (Git unavailable to verify ignore status): {rel}"
+
+    is_tracked = (
+        rel.casefold() in {entry.casefold() for entry in tracked_files}
+        if os.name == "nt"
+        else rel in tracked_files
+    )
+    if is_tracked:
+        return f"Tracked environment file must not be committed to Git: {rel}"
+
+    ignored = _is_git_ignored(root, rel)
+    if ignored is None:
+        return f"Forbidden environment file present (Git unavailable to verify ignore status): {rel}"
+    if not ignored:
+        return f"Forbidden unignored environment file present in workspace/repo: {rel}"
+
+    return None
+
+
 def scan_repository(root: Path = REPO_ROOT) -> list[str]:
     """Return human-readable findings without ever printing raw matched secret values."""
     findings: list[str] = []
-    for path in root.rglob("*"):
+    tracked_files: set[str] | None = None
+    git_checked = False
+
+    for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in SKIP_DIR_NAMES for part in path.parts):
+        rel_path = path.relative_to(root)
+        if any(part in SKIP_DIR_NAMES for part in rel_path.parts):
             continue
 
-        rel = path.relative_to(root).as_posix()
-        if path.name == ".env" or (path.name.startswith(".env.") and rel not in ALLOWED_ENV_EXAMPLE_FILES):
-            findings.append(f"Forbidden environment file present in workspace/repo: {rel}")
-            continue
+        rel = rel_path.as_posix()
+        is_env_file = path.name == ".env" or path.name.startswith(".env.")
+        if is_env_file and rel not in ALLOWED_ENV_EXAMPLE_FILES:
+            if not git_checked:
+                tracked_files = _get_git_tracked_files(root)
+                git_checked = True
+            env_finding = _check_env_file_policy(root, rel, tracked_files)
+            if env_finding is not None:
+                findings.append(env_finding)
+            else:
+                # Verified untracked and Git-ignored local .env file: skip secret-pattern scanning
+                # so legitimate local developer credentials do not trigger false positives.
+                continue
 
         if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".pdf", ".ico", ".woff", ".woff2"}:
             continue

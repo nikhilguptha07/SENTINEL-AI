@@ -8,13 +8,15 @@
 ## 1. Supabase Database & Auth Setup
 
 ### A. Apply Migrations & RLS Policies (Non-Destructive Order)
-Open **Supabase Dashboard -> SQL Editor** (or `psql` against your target Supabase database) and run these files strictly in order:
+Confirm your target is an **isolated non-production Supabase project** (never run unreviewed migrations on production). Open **Supabase Dashboard -> SQL Editor** (or `psql -v ON_ERROR_STOP=1` against your target Supabase database) and run these files strictly in order:
 
 1. `database/migrations/0001_initial_schema.sql` — Core tables (`profiles`, `organizations`, `organization_members`, `incidents`, `incident_analyses`, `incident_feedback`, `memory_references`) and base indexes.
 2. `database/migrations/0002_auth_triggers_constraints_and_indexes.sql` — `is_demo` flag, `set_updated_at()` triggers, cross-organization parent consistency triggers, `on_auth_user_created` profile/org provisioning trigger, data-quality checks, and query indexes.
-3. `database/policies/0001_rls_policies.sql` — Enables Row-Level Security on all 7 tables and defines baseline policies.
-4. `database/policies/0002_rls_hardening.sql` — Pins `search_path` on `SECURITY DEFINER` helpers, revokes `anon` table privileges, scopes policies to `authenticated`, and prevents org-role escalation.
+3. `database/migrations/0003_feedback_retention_jobs.sql` — `feedback_retention_jobs` table, lease/idempotency indexes, `updated_at` trigger, and parent consistency trigger.
+4. `database/policies/0002_rls_hardening.sql` — Enables Row-Level Security on all 7 core tables, pins `search_path` on `SECURITY DEFINER` helpers, revokes `anon` table privileges, enforces column-level `UPDATE` grants and `incidents.organization_id` immutability, enforces owner-only role/transfer RPCs, and drops any legacy `0001_rls_policies.sql` policies *(skip `database/policies/0001_rls_policies.sql`; `0002_rls_hardening.sql` intentionally supersedes it)*.
+5. `database/policies/0003_feedback_retention_jobs_rls.sql` — Enables RLS on `feedback_retention_jobs` and configures `authenticated` (`SELECT`) + `service_role` grants.
 
+> **Note:** Because this repository uses standalone SQL files under `database/` rather than a `supabase/` CLI directory, `supabase_migrations.schema_migrations` will not exist unless managed separately by Supabase CLI.
 > **Do NOT enable `pgvector` or replace Hindsight Cloud with PostgreSQL vector search.** Structured relational records live in Supabase; AI memory lives in Hindsight Cloud.
 
 ### B. Seed Synthetic Demo Data (Repeatable / Idempotent)

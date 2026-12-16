@@ -57,48 +57,81 @@ as $$
 declare
     parent_org_id uuid;
     linked_incident_id uuid;
+    linked_org_id uuid;
 begin
     select i.organization_id
       into parent_org_id
       from public.incidents i
      where i.id = new.incident_id;
 
-    if parent_org_id is null then
-        raise exception 'Referenced incident % does not exist', new.incident_id;
+    if not found or parent_org_id is null then
+        raise exception 'Referenced incident % does not exist', new.incident_id
+            using errcode = '23503';
     end if;
 
-    if new.organization_id <> parent_org_id then
+    if new.organization_id is distinct from parent_org_id then
         raise exception
             'Cross-organization mismatch: row organization_id % does not match incident organization_id %',
             new.organization_id,
-            parent_org_id;
+            parent_org_id
+            using errcode = '42501';
     end if;
 
     if tg_table_name = 'incident_feedback' and new.analysis_id is not null then
-        select a.incident_id
-          into linked_incident_id
+        select a.incident_id, a.organization_id
+          into linked_incident_id, linked_org_id
           from public.incident_analyses a
          where a.id = new.analysis_id;
+
+        if not found then
+            raise exception 'Referenced analysis_id % does not exist', new.analysis_id
+                using errcode = '23503';
+        end if;
 
         if linked_incident_id is distinct from new.incident_id then
             raise exception
                 'analysis_id % does not belong to incident_id %',
                 new.analysis_id,
-                new.incident_id;
+                new.incident_id
+                using errcode = '42501';
+        end if;
+
+        if linked_org_id is distinct from new.organization_id then
+            raise exception
+                'Cross-organization mismatch: analysis_id % organization_id % does not match feedback organization_id %',
+                new.analysis_id,
+                linked_org_id,
+                new.organization_id
+                using errcode = '42501';
         end if;
     end if;
 
     if tg_table_name = 'memory_references' and new.feedback_id is not null then
-        select f.incident_id
-          into linked_incident_id
+        select f.incident_id, f.organization_id
+          into linked_incident_id, linked_org_id
           from public.incident_feedback f
          where f.id = new.feedback_id;
+
+        if not found then
+            raise exception 'Referenced feedback_id % does not exist', new.feedback_id
+                using errcode = '23503';
+        end if;
 
         if linked_incident_id is distinct from new.incident_id then
             raise exception
                 'feedback_id % does not belong to incident_id %',
                 new.feedback_id,
-                new.incident_id;
+                new.incident_id
+                using errcode = '42501';
+        end if;
+
+        if linked_org_id is distinct from new.organization_id then
+            raise exception
+                'Cross-organization mismatch: feedback_id % organization_id % does not match memory reference organization_id %',
+                new.feedback_id,
+                linked_org_id,
+                new.organization_id
+                using errcode = '42501';
         end if;
     end if;
 
