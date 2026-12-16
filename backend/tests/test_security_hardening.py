@@ -973,3 +973,480 @@ def test_server_side_role_permissions_reject_unauthorized_or_invalid_roles(
     with pytest.raises(AppError) as invalid_exc:
         require_org_role(repo, AuthenticatedUser(user_id=corrupted_role_user), org_id)
     assert invalid_exc.value.status_code == 403
+
+
+class _HookedTableQuery:
+    """Delegate PostgREST table calls to ``FakeSupabaseClient`` with an execute hook."""
+
+    def __init__(self, inner, on_execute) -> None:
+        self._inner = inner
+        self._on_execute = on_execute
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._inner, name)
+        if not callable(attr) or name == "execute":
+            return attr
+
+        def _chained(*args, **kwargs):
+            res = attr(*args, **kwargs)
+            return self if res is self._inner else res
+
+        return _chained
+
+    def execute(self):
+        self._on_execute(self._inner)
+        return self._inner.execute()
+
+
+class _HookedFakeSupabase:
+    def __init__(self, base: FakeSupabaseClient, on_execute) -> None:
+        self._base = base
+        self._on_execute = on_execute
+
+    def table(self, name: str):
+        return _HookedTableQuery(self._base.table(name), self._on_execute)
+
+
+def test_supabase_retention_job_lease_fencing_and_reclaim(
+    org_id: UUID,
+    user_id: UUID,
+) -> None:
+    fake_supa = FakeSupabaseClient()
+    fake_supa.tables["organization_members"] = [
+        {"id": str(uuid4()), "organization_id": str(org_id), "user_id": str(user_id), "role": "member"}
+    ]
+    recorded_update_filters: list[list[tuple[str, str, object]]] = []
+    expire_before_next_update = False
+    t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _on_execute(inner) -> None:
+        nonlocal expire_before_next_update
+        if inner._table == "feedback_retention_jobs" and inner._update_data is not None:
+            recorded_update_filters.append(list(inner._filters))
+            if expire_before_next_update:
+                expire_before_next_update = False
+                for row in fake_supa.tables.get("feedback_retention_jobs", []):
+                    row["lease_expires_at"] = (t0 + timedelta(seconds=1)).isoformat()
+
+    repo = SupabaseIncidentRepository(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+        ),
+        client=_HookedFakeSupabase(fake_supa, _on_execute),
+    )
+
+    inc = repo.create_incident(
+        user_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title="Supabase retention lease fencing",
+            service_name="payment-service",
+            environment=Environment.PRODUCTION,
+            description="Testing DB-side lease expiration guard.",
+            error_logs="ERROR HikariPool timeout",
+            reported_severity=Severity.HIGH,
+        ),
+    )
+    payload = FeedbackCreateRequest(
+        outcome=FeedbackOutcome.RESOLVED,
+        confirmed_root_cause="Pool leak",
+        retain_in_memory=True,
+    )
+    fb = repo.save_feedback(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        user_id=user_id,
+        payload=payload,
+        retained_in_memory=False,
+    )
+    idem_key = build_feedback_idempotency_key(org_id, inc.incident_id, payload)
+    doc_id = build_feedback_document_id(fb.feedback_id)
+
+    # 1. Worker 1 claims a 10s lease at t0
+    job_w1, token_w1 = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-1",
+        lease_seconds=10,
+        now=t0,
+    )
+    assert token_w1 is not None
+
+    # 2. Active lease prevents Worker 2 from claiming at t0 + 5s
+    active_job, token_w2_early = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-2",
+        lease_seconds=30,
+        now=t0 + timedelta(seconds=5),
+    )
+    assert token_w2_early is None
+    assert active_job.claim_token == token_w1
+    assert active_job.attempt_count == 1
+
+    # 3. Expired lease cannot complete a job (checked directly at t0 + 11s)
+    with pytest.raises(AppError) as expired_exc:
+        repo.complete_feedback_retention_job(
+            job_id=job_w1.job_id,
+            organization_id=org_id,
+            feedback_id=fb.feedback_id,
+            user_id=user_id,
+            claim_token=token_w1,
+            hindsight_document_id=doc_id,
+            memory_reference_id=doc_id,
+            now=t0 + timedelta(seconds=11),
+        )
+    assert expired_exc.value.status_code == 409
+    assert expired_exc.value.code == "STALE_WORKER_CLAIM"
+
+    # 4. TOCTOU race: lease appears valid on SELECT at t0 + 5s, expires in DB before UPDATE executes
+    expire_before_next_update = True
+    t_toctou = t0 + timedelta(seconds=5)
+    with pytest.raises(AppError) as toctou_exc:
+        repo.complete_feedback_retention_job(
+            job_id=job_w1.job_id,
+            organization_id=org_id,
+            feedback_id=fb.feedback_id,
+            user_id=user_id,
+            claim_token=token_w1,
+            hindsight_document_id=doc_id,
+            memory_reference_id=doc_id,
+            now=t_toctou,
+        )
+    assert toctou_exc.value.status_code == 409
+    assert toctou_exc.value.code == "STALE_WORKER_CLAIM"
+    assert ("gt", "lease_expires_at", t_toctou.isoformat()) in recorded_update_filters[-1]
+    assert fake_supa.tables["feedback_retention_jobs"][0]["status"] == RetentionJobStatus.CLAIMED.value
+
+    # 5. Expired lease can be reclaimed with a new claim token at t0 + 15s
+    job_w2, token_w2 = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-2",
+        lease_seconds=30,
+        now=t0 + timedelta(seconds=15),
+    )
+    assert token_w2 is not None and token_w2 != token_w1
+    assert job_w2.attempt_count == 2
+    assert job_w2.claimed_by_worker == "worker-2"
+
+    # 6. Stale claim token (worker-1) cannot complete even while job is claimed with a valid lease
+    with pytest.raises(AppError) as stale_token_exc:
+        repo.complete_feedback_retention_job(
+            job_id=job_w2.job_id,
+            organization_id=org_id,
+            feedback_id=fb.feedback_id,
+            user_id=user_id,
+            claim_token=token_w1,
+            hindsight_document_id=doc_id,
+            memory_reference_id=doc_id,
+            now=t0 + timedelta(seconds=20),
+        )
+    assert stale_token_exc.value.status_code == 409
+    assert stale_token_exc.value.code == "STALE_WORKER_CLAIM"
+
+    # 7. Valid lease + current claim token completes cleanly and sends DB lease filter
+    t_complete = t0 + timedelta(seconds=20)
+    completed = repo.complete_feedback_retention_job(
+        job_id=job_w2.job_id,
+        organization_id=org_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        claim_token=token_w2,
+        hindsight_document_id=doc_id,
+        memory_reference_id=doc_id,
+        now=t_complete,
+    )
+    assert completed.status == RetentionJobStatus.COMPLETED.value
+    assert completed.claim_token is None
+    assert completed.lease_expires_at is None
+    assert completed.memory_reference_id == doc_id
+    assert ("gt", "lease_expires_at", t_complete.isoformat()) in recorded_update_filters[-1]
+    assert ("eq", "claim_token", token_w2) in recorded_update_filters[-1]
+
+
+def test_supabase_retention_job_concurrent_duplicate_insert_handling(
+    org_id: UUID,
+    user_id: UUID,
+) -> None:
+    class _FakeUniqueViolationError(Exception):
+        code = "23505"
+
+    fake_supa = FakeSupabaseClient()
+    fake_supa.tables["organization_members"] = [
+        {"id": str(uuid4()), "organization_id": str(org_id), "user_id": str(user_id), "role": "member"}
+    ]
+    t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+    race_mode: str | None = "unique_violation"
+
+    def _on_execute(inner) -> None:
+        nonlocal race_mode
+        if (
+            inner._table == "feedback_retention_jobs"
+            and inner._insert_rows is not None
+            and race_mode is not None
+        ):
+            mode = race_mode
+            race_mode = None
+            if mode == "unique_violation":
+                # Simulate concurrent Worker 1 committing right before Worker 2's INSERT
+                attempted = dict(inner._insert_rows[0])
+                winner_row = {
+                    **attempted,
+                    "id": str(uuid4()),
+                    "claim_token": "claim_winner_1",
+                    "claimed_by_worker": "worker-1",
+                    "attempt_count": 1,
+                    "created_at": t0.isoformat(),
+                    "updated_at": t0.isoformat(),
+                }
+                fake_supa.tables.setdefault("feedback_retention_jobs", []).append(winner_row)
+                raise _FakeUniqueViolationError(
+                    'duplicate key value violates unique constraint "uq_feedback_retention_jobs_org_idempotency"'
+                )
+            if mode == "unexpected_db_error":
+                raise RuntimeError("Foreign key or connection failure 00000000-0000-0000-0000-000000023505")
+
+    repo = SupabaseIncidentRepository(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+        ),
+        client=_HookedFakeSupabase(fake_supa, _on_execute),
+    )
+
+    inc = repo.create_incident(
+        user_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title="Concurrent retention job insert race",
+            service_name="payment-service",
+            environment=Environment.PRODUCTION,
+            description="Testing duplicate insert recovery.",
+            error_logs="ERROR HikariPool timeout",
+            reported_severity=Severity.HIGH,
+        ),
+    )
+    payload = FeedbackCreateRequest(
+        outcome=FeedbackOutcome.RESOLVED,
+        confirmed_root_cause="Pool leak",
+        retain_in_memory=True,
+    )
+    fb = repo.save_feedback(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        user_id=user_id,
+        payload=payload,
+        retained_in_memory=False,
+    )
+    idem_key = build_feedback_idempotency_key(org_id, inc.incident_id, payload)
+    doc_id = build_feedback_document_id(fb.feedback_id)
+
+    # Worker 2 loses INSERT race due to 23505 -> re-fetches Worker 1's active row without creating a duplicate
+    raced_job, raced_token = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-2",
+        lease_seconds=30,
+        now=t0 + timedelta(seconds=2),
+    )
+    assert raced_token is None
+    assert raced_job.claimed_by_worker == "worker-1"
+    assert raced_job.claim_token == "claim_winner_1"
+    assert len(fake_supa.tables["feedback_retention_jobs"]) == 1
+
+    # Unexpected non-duplicate DB errors (even containing 23505 inside a UUID) must NOT be treated as duplicate-key
+    fake_supa.tables["feedback_retention_jobs"].clear()
+    race_mode = "unexpected_db_error"
+    with pytest.raises(AppError) as db_err:
+        repo.claim_feedback_retention_job(
+            organization_id=org_id,
+            incident_id=inc.incident_id,
+            feedback_id=fb.feedback_id,
+            user_id=user_id,
+            idempotency_key=idem_key,
+            hindsight_document_id=doc_id,
+            worker_id="worker-3",
+            lease_seconds=30,
+            now=t0 + timedelta(seconds=3),
+        )
+    assert db_err.value.status_code == 503
+    assert db_err.value.code == "DATABASE_ERROR"
+
+
+def test_supabase_concurrent_expired_retention_job_reclaim_cas_race(
+    org_id: UUID,
+    user_id: UUID,
+) -> None:
+    fake_supa = FakeSupabaseClient()
+    fake_supa.tables["organization_members"] = [
+        {"id": str(uuid4()), "organization_id": str(org_id), "user_id": str(user_id), "role": "member"}
+    ]
+    t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+    t_reclaim = t0 + timedelta(seconds=15)
+
+    reclaim_race_active = False
+    winner_outcome: list[tuple[object, str | None]] = []
+
+    def _on_execute(inner) -> None:
+        nonlocal reclaim_race_active
+        if (
+            reclaim_race_active
+            and inner._table == "feedback_retention_jobs"
+            and inner._update_data is not None
+        ):
+            reclaim_race_active = False
+            # Competing worker reads the same stale job snapshot and wins the CAS update first
+            winner_outcome.append(
+                repo.claim_feedback_retention_job(
+                    organization_id=org_id,
+                    incident_id=inc.incident_id,
+                    feedback_id=fb.feedback_id,
+                    user_id=user_id,
+                    idempotency_key=idem_key,
+                    hindsight_document_id=doc_id,
+                    worker_id="worker-1",
+                    lease_seconds=30,
+                    now=t_reclaim,
+                )
+            )
+
+    repo = SupabaseIncidentRepository(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+        ),
+        client=_HookedFakeSupabase(fake_supa, _on_execute),
+    )
+
+    inc = repo.create_incident(
+        user_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title="Expired retention reclaim CAS race",
+            service_name="payment-service",
+            environment=Environment.PRODUCTION,
+            description="Testing competing CAS reclaim on an expired lease.",
+            error_logs="ERROR HikariPool timeout",
+            reported_severity=Severity.HIGH,
+        ),
+    )
+    payload = FeedbackCreateRequest(
+        outcome=FeedbackOutcome.RESOLVED,
+        confirmed_root_cause="Pool leak",
+        retain_in_memory=True,
+    )
+    fb = repo.save_feedback(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        user_id=user_id,
+        payload=payload,
+        retained_in_memory=False,
+    )
+    idem_key = build_feedback_idempotency_key(org_id, inc.incident_id, payload)
+    doc_id = build_feedback_document_id(fb.feedback_id)
+
+    # 1. Create one retention job with an expired lease (expires at t0 + 10s) and existing claim token
+    initial_job, token_old = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-0",
+        lease_seconds=10,
+        now=t0,
+    )
+    assert token_old is not None
+    assert initial_job.attempt_count == 1
+    assert initial_job.claim_token == token_old
+
+    # 2. Simulate worker-2 and worker-1 both attempting to reclaim from the same expired snapshot
+    reclaim_race_active = True
+    loser_job, loser_token = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-2",
+        lease_seconds=30,
+        now=t_reclaim,
+    )
+
+    assert len(winner_outcome) == 1
+    winner_job, winner_token = winner_outcome[0]
+
+    # 3-7. Exactly one worker wins the CAS reclaim; attempt_count increments only once (1 -> 2)
+    assert winner_token is not None and winner_token != token_old
+    assert loser_token is None
+    assert len(fake_supa.tables["feedback_retention_jobs"]) == 1
+
+    persisted_row = fake_supa.tables["feedback_retention_jobs"][0]
+    assert persisted_row["claim_token"] == winner_token
+    assert persisted_row["claimed_by_worker"] == "worker-1"
+    assert persisted_row["attempt_count"] == 2
+
+    fetched_job = repo.get_feedback_retention_job(
+        organization_id=org_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+    )
+    assert fetched_job is not None
+    assert fetched_job.claim_token == winner_token
+    assert fetched_job.claimed_by_worker == "worker-1"
+    assert fetched_job.attempt_count == 2
+    assert winner_job.attempt_count == 2  # type: ignore[attr-defined]
+    assert loser_job.claim_token == winner_token
+    assert loser_job.claimed_by_worker == "worker-1"
+    assert loser_job.attempt_count == 2
+
+    # 8. Losing worker cannot overwrite the winning claim via stale token completion or re-claim
+    with pytest.raises(AppError) as stale_complete:
+        repo.complete_feedback_retention_job(
+            job_id=initial_job.job_id,
+            organization_id=org_id,
+            feedback_id=fb.feedback_id,
+            user_id=user_id,
+            claim_token=token_old,
+            hindsight_document_id=doc_id,
+            memory_reference_id=doc_id,
+            now=t_reclaim + timedelta(seconds=1),
+        )
+    assert stale_complete.value.status_code == 409
+    assert stale_complete.value.code == "STALE_WORKER_CLAIM"
+
+    retry_job, retry_token = repo.claim_feedback_retention_job(
+        organization_id=org_id,
+        incident_id=inc.incident_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+        idempotency_key=idem_key,
+        hindsight_document_id=doc_id,
+        worker_id="worker-2",
+        lease_seconds=30,
+        now=t_reclaim + timedelta(seconds=1),
+    )
+    assert retry_token is None
+    assert retry_job.claim_token == winner_token
+    assert retry_job.claimed_by_worker == "worker-1"
+    assert retry_job.attempt_count == 2

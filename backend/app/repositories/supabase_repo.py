@@ -766,6 +766,120 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to list memory references.") from exc
 
+    @staticmethod
+    def _is_unique_violation_error(exc: Exception) -> bool:
+        """Return True only when ``exc`` indicates a PostgreSQL 23505 unique violation."""
+        candidates: list[Any] = [exc]
+        orig = getattr(exc, "orig", None)
+        if orig is not None:
+            candidates.append(orig)
+        args = getattr(exc, "args", ())
+        if isinstance(args, tuple) and args and isinstance(args[0], dict):
+            candidates.append(args[0])
+
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                code = candidate.get("code") or candidate.get("pgcode")
+            else:
+                code = getattr(candidate, "code", None) or getattr(candidate, "pgcode", None)
+            if str(code or "").strip() == "23505":
+                return True
+
+        combined = " ".join(
+            part
+            for part in (
+                str(exc),
+                str(getattr(exc, "message", "") or ""),
+                str(getattr(exc, "details", "") or ""),
+            )
+            if part
+        ).lower()
+        return (
+            "duplicate key value violates unique constraint" in combined
+            or "unique constraint" in combined
+        )
+
+    def _fetch_retention_job(
+        self,
+        *,
+        client: Any,
+        organization_id: UUID,
+        idempotency_key: str | None = None,
+        feedback_id: UUID | None = None,
+    ) -> FeedbackRetentionJob | None:
+        query = (
+            client.table("feedback_retention_jobs")
+            .select("*")
+            .eq("organization_id", str(organization_id))
+        )
+        if idempotency_key is not None:
+            query = query.eq("idempotency_key", idempotency_key)
+        if feedback_id is not None:
+            query = query.eq("feedback_id", str(feedback_id))
+        res = query.limit(1).execute()
+        if not res.data:
+            return None
+        return self._retention_job_from_row(res.data[0])
+
+    def _claim_existing_retention_job(
+        self,
+        *,
+        client: Any,
+        job: FeedbackRetentionJob,
+        organization_id: UUID,
+        feedback_id: UUID,
+        idempotency_key: str,
+        worker_id: str,
+        lease_until: str,
+        now_iso: str,
+        current_time: datetime,
+    ) -> tuple[FeedbackRetentionJob, str | None]:
+        if job.feedback_id != feedback_id:
+            raise AppError(409, "CONFLICT", "Idempotency key belongs to a different feedback.")
+        if job.idempotency_key != idempotency_key:
+            raise AppError(
+                409,
+                "CONFLICT",
+                "Feedback already has a retention job with a different idempotency key.",
+            )
+        if job.status == RetentionJobStatus.COMPLETED.value:
+            return job, None
+        if (
+            job.status == RetentionJobStatus.CLAIMED.value
+            and job.lease_expires_at is not None
+            and job.lease_expires_at > current_time
+        ):
+            return job, None
+
+        claim_token = f"claim_{uuid4().hex}"
+        cas_query = (
+            client.table("feedback_retention_jobs")
+            .update(
+                {
+                    "status": RetentionJobStatus.CLAIMED.value,
+                    "claim_token": claim_token,
+                    "claimed_by_worker": worker_id,
+                    "lease_expires_at": lease_until,
+                    "attempt_count": job.attempt_count + 1,
+                    "updated_at": now_iso,
+                }
+            )
+            .eq("id", str(job.job_id))
+            .eq("organization_id", str(organization_id))
+            .eq("status", str(job.status))
+        )
+        if job.claim_token is not None:
+            cas_query = cas_query.eq("claim_token", job.claim_token)
+        updated_res = cas_query.execute()
+        if not updated_res.data:
+            latest_job = self._fetch_retention_job(
+                client=client,
+                organization_id=organization_id,
+                idempotency_key=idempotency_key,
+            )
+            return (latest_job or job), None
+        return self._retention_job_from_row(updated_res.data[0]), claim_token
+
     def claim_feedback_retention_job(
         self,
         *,
@@ -800,72 +914,78 @@ class SupabaseIncidentRepository:
             if not fb_res.data:
                 raise AppError(404, "NOT_FOUND", "Feedback record not found for incident.")
 
-            existing_res = (
-                client.table("feedback_retention_jobs")
-                .select("*")
-                .eq("organization_id", str(organization_id))
-                .eq("idempotency_key", idempotency_key)
-                .limit(1)
-                .execute()
+            existing_job = self._fetch_retention_job(
+                client=client,
+                organization_id=organization_id,
+                idempotency_key=idempotency_key,
             )
-            if existing_res.data:
-                job = self._retention_job_from_row(existing_res.data[0])
-                if job.feedback_id != feedback_id:
-                    raise AppError(409, "CONFLICT", "Idempotency key belongs to a different feedback.")
-                if job.status == RetentionJobStatus.COMPLETED.value:
-                    return job, None
-                if (
-                    job.status == RetentionJobStatus.CLAIMED.value
-                    and job.lease_expires_at is not None
-                    and job.lease_expires_at > current_time
-                ):
-                    return job, None
+            if existing_job is not None:
+                return self._claim_existing_retention_job(
+                    client=client,
+                    job=existing_job,
+                    organization_id=organization_id,
+                    feedback_id=feedback_id,
+                    idempotency_key=idempotency_key,
+                    worker_id=worker_id,
+                    lease_until=lease_until,
+                    now_iso=now_iso,
+                    current_time=current_time,
+                )
 
-                claim_token = f"claim_{uuid4().hex}"
-                cas_query = (
+            claim_token = f"claim_{uuid4().hex}"
+            try:
+                insert_res = (
                     client.table("feedback_retention_jobs")
-                    .update(
+                    .insert(
                         {
+                            "organization_id": str(organization_id),
+                            "incident_id": str(incident_id),
+                            "feedback_id": str(feedback_id),
+                            "idempotency_key": idempotency_key,
+                            "hindsight_document_id": hindsight_document_id,
                             "status": RetentionJobStatus.CLAIMED.value,
                             "claim_token": claim_token,
                             "claimed_by_worker": worker_id,
                             "lease_expires_at": lease_until,
-                            "attempt_count": job.attempt_count + 1,
+                            "attempt_count": 1,
+                            "created_at": now_iso,
                             "updated_at": now_iso,
                         }
                     )
-                    .eq("id", str(job.job_id))
-                    .eq("organization_id", str(organization_id))
-                    .eq("status", str(job.status))
+                    .execute()
                 )
-                if job.claim_token is not None:
-                    cas_query = cas_query.eq("claim_token", job.claim_token)
-                updated_res = cas_query.execute()
-                if not updated_res.data:
-                    return job, None
-                return self._retention_job_from_row(updated_res.data[0]), claim_token
+            except Exception as insert_exc:
+                if not self._is_unique_violation_error(insert_exc):
+                    raise
+                concurrent_job = self._fetch_retention_job(
+                    client=client,
+                    organization_id=organization_id,
+                    idempotency_key=idempotency_key,
+                )
+                if concurrent_job is None:
+                    concurrent_job = self._fetch_retention_job(
+                        client=client,
+                        organization_id=organization_id,
+                        feedback_id=feedback_id,
+                    )
+                if concurrent_job is None:
+                    raise AppError(
+                        503,
+                        "DATABASE_ERROR",
+                        "Failed to reconcile concurrent feedback retention job.",
+                    ) from insert_exc
+                return self._claim_existing_retention_job(
+                    client=client,
+                    job=concurrent_job,
+                    organization_id=organization_id,
+                    feedback_id=feedback_id,
+                    idempotency_key=idempotency_key,
+                    worker_id=worker_id,
+                    lease_until=lease_until,
+                    now_iso=now_iso,
+                    current_time=current_time,
+                )
 
-            claim_token = f"claim_{uuid4().hex}"
-            insert_res = (
-                client.table("feedback_retention_jobs")
-                .insert(
-                    {
-                        "organization_id": str(organization_id),
-                        "incident_id": str(incident_id),
-                        "feedback_id": str(feedback_id),
-                        "idempotency_key": idempotency_key,
-                        "hindsight_document_id": hindsight_document_id,
-                        "status": RetentionJobStatus.CLAIMED.value,
-                        "claim_token": claim_token,
-                        "claimed_by_worker": worker_id,
-                        "lease_expires_at": lease_until,
-                        "attempt_count": 1,
-                        "created_at": now_iso,
-                        "updated_at": now_iso,
-                    }
-                )
-                .execute()
-            )
             if not insert_res.data:
                 raise AppError(503, "DATABASE_ERROR", "Retention job insert returned no record.")
             return self._retention_job_from_row(insert_res.data[0]), claim_token
@@ -934,8 +1054,10 @@ class SupabaseIncidentRepository:
                 )
                 .eq("id", str(job_id))
                 .eq("organization_id", str(organization_id))
+                .eq("feedback_id", str(feedback_id))
                 .eq("status", RetentionJobStatus.CLAIMED.value)
                 .eq("claim_token", claim_token)
+                .gt("lease_expires_at", current_time.isoformat())
                 .execute()
             )
             if not res.data:

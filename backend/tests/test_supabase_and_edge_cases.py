@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -66,6 +67,10 @@ class _FakeTableQuery:
         self._filters.append(("neq", col, val))
         return self
 
+    def gt(self, col: str, val: Any) -> "_FakeTableQuery":
+        self._filters.append(("gt", col, val))
+        return self
+
     def in_(self, col: str, vals: list[Any]) -> "_FakeTableQuery":
         self._filters.append(("in", col, set(vals)))
         return self
@@ -120,12 +125,33 @@ class _FakeTableQuery:
                 return True
         return False
 
+    @staticmethod
+    def _coerce_comparable(val: Any) -> Any:
+        if isinstance(val, datetime):
+            return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        if isinstance(val, str):
+            try:
+                parsed = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return val
+        return val
+
     def _matches(self, row: dict[str, Any]) -> bool:
         for op, col, val in self._filters:
             if op == "eq" and row.get(col) != val:
                 return False
             if op == "neq" and row.get(col) == val:
                 return False
+            if op == "gt":
+                row_val = row.get(col)
+                if row_val is None:
+                    return False
+                try:
+                    if not (self._coerce_comparable(row_val) > self._coerce_comparable(val)):
+                        return False
+                except TypeError:
+                    return False
             if op == "in" and row.get(col) not in val:
                 return False
         if self._or_expr is not None and not self._matches_or(row, self._or_expr):
