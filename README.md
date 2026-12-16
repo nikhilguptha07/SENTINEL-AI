@@ -36,12 +36,14 @@ Engineering teams repeatedly investigate the same production incidents because p
 
 | Member | Name | GitHub | Role | Branch | Owned Directories |
 |---|---|---|---|---|---|
-| Member 1 | Nikhil | `@nikhilguptha07` | Repository Owner, Team Leader & Frontend Developer | `feature/frontend` | `frontend/` |
+| Member 1 | Nikhil | `@nikhilguptha07` | Repository Owner & Frontend Developer | `feature/frontend` | `frontend/` |
 | Member 2 | Venky | `@kolaVenky123` | Backend & Groq AI Developer | `feature/backend` | `backend/` |
-| Member 3 | Nagarjuna Manda | `@mnagarjuna303-ops` | Hindsight Memory & Learning Engineer | `feature/memory` | `memory/` |
-| Member 4 | Suvarna Raju | `@suvarnarajukavadi-pixel` | Supabase, Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
+| Member 3 | Nagarjuna Manda | `@mnagarjuna303-ops` | Team Leader & Hindsight Memory Engineer | `feature/memory` | `memory/` |
+| Member 4 | Suvarna Raju | `@suvarnarajukavadi-pixel` | Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
 
-*Note: Directory ownership is a collaborative workflow rule enforced via PR review and `CODEOWNERS`, not an automatic GitHub branch permission lock.*
+- **Team Leadership:** **Nagarjuna Manda (`@mnagarjuna303-ops`)** is the Team Leader, responsible for team coordination, technical decisions, progress monitoring, integration planning, and final project demonstration.
+- **Repository Ownership:** **Nikhil (`@nikhilguptha07`)** remains the GitHub Repository Owner (`nikhilguptha07/SENTINEL-AI`).
+- *Note: Directory ownership is a collaborative workflow rule enforced via PR review and `CODEOWNERS`, not an automatic GitHub branch permission lock.*
 
 ---
 

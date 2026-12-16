@@ -1,6 +1,6 @@
 # Hindsight Memory Design — SENTINEL AI
 
-**Owner:** Member 3 — Nagarjuna Manda (`@mnagarjuna303-ops`) | Branch: `feature/memory` | Directory: `memory/`
+**Owner:** Member 3 — Nagarjuna Manda (`@mnagarjuna303-ops`, Team Leader & Hindsight Memory Engineer) | Branch: `feature/memory` | Directory: `memory/`
 
 ---
 

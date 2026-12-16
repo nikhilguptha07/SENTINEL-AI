@@ -7,12 +7,12 @@ Follow this guide so all four team members can collaborate cleanly without overw
 
 ## Team & Branch Ownership
 
-| Member | GitHub | Branch | Owned Directories |
-|---|---|---|---|
-| **Nikhil** (Owner/Lead) | `@nikhilguptha07` | `feature/frontend` | `frontend/` |
-| **Venky** | `@kolaVenky123` | `feature/backend` | `backend/` |
-| **Nagarjuna Manda** | `@mnagarjuna303-ops` | `feature/memory` | `memory/` |
-| **Suvarna Raju** | `@suvarnarajukavadi-pixel` | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
+| Member | GitHub | Role | Branch | Owned Directories |
+|---|---|---|---|---|
+| **Nikhil** (Repository Owner) | `@nikhilguptha07` | Repository Owner & Frontend Developer | `feature/frontend` | `frontend/` |
+| **Venky** | `@kolaVenky123` | Backend & Groq AI Developer | `feature/backend` | `backend/` |
+| **Nagarjuna Manda** (Team Leader) | `@mnagarjuna303-ops` | Team Leader & Hindsight Memory Engineer | `feature/memory` | `memory/` |
+| **Suvarna Raju** | `@suvarnarajukavadi-pixel` | Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
 
 > **Important:** Directory ownership is a **team collaboration rule** (supported by `.github/CODEOWNERS` review requests), not an automatic GitHub write lock. Always double-check `git status` and `git diff` before committing so you only modify files in your module.
 
@@ -63,7 +63,7 @@ Before starting work each day or opening a PR, pull the latest shared changes fr
 git fetch origin
 git merge origin/develop
 ```
-If merge conflicts occur in shared files (`docs/API_CONTRACT.md`, `pyproject.toml`, etc.), coordinate with **Nikhil (`@nikhilguptha07`)** before resolving.
+If merge conflicts occur in shared files (`docs/API_CONTRACT.md`, `pyproject.toml`, etc.), coordinate with Team Leader **Nagarjuna Manda (`@mnagarjuna303-ops`)** and Repository Owner **Nikhil (`@nikhilguptha07`)** before resolving.
 
 ### 5. Check Changed Files & Run Secret Scan Before Committing
 ```bash
@@ -83,4 +83,4 @@ git push -u origin feature/<your-module>
 1. Go to `https://github.com/nikhilguptha07/SENTINEL-AI/pulls`.
 2. Set **base** = `develop` and **compare** = `feature/<your-module>`.
 3. Fill out every section of `.github/pull_request_template.md` (summary, module owner, tests run, API contract changes, security check).
-4. Wait for review from the repository owner (`@nikhilguptha07`) and relevant module owners before merging. **Do not self-merge breaking or cross-module PRs without review.**
+4. Wait for review from Team Leader (`@mnagarjuna303-ops`), Repository Owner (`@nikhilguptha07`), and relevant module owners before merging. **Do not self-merge breaking or cross-module PRs without review.**

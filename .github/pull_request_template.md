@@ -8,7 +8,7 @@
 - [ ] Backend (`backend/`) — `@kolaVenky123`
 - [ ] Memory (`memory/`) — `@mnagarjuna303-ops`
 - [ ] Database / Integration / DevOps (`database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/`) — `@suvarnarajukavadi-pixel`
-- [ ] Shared Docs / Contracts (`docs/`) — Coordinated with `@nikhilguptha07`
+- [ ] Shared Docs / Contracts (`docs/`) — Coordinated with `@mnagarjuna303-ops` (Team Leader) and `@nikhilguptha07` (Repository Owner)
 
 **Related Issue:** Closes #
 

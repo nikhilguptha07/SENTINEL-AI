@@ -1,6 +1,6 @@
 # SENTINEL AI — Frontend Application
 
-**Owner:** Member 1 — Nikhil (`@nikhilguptha07`)  
+**Owner:** Member 1 — Nikhil (`@nikhilguptha07`, Repository Owner & Frontend Developer)  
 **Branch:** `feature/frontend`
 
 ## Stack

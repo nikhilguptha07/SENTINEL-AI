@@ -1,6 +1,6 @@
 # SENTINEL AI — Shared Hindsight Memory Module
 
-**Owner:** Member 3 — Nagarjuna Manda (`@mnagarjuna303-ops`)  
+**Owner:** Member 3 — Nagarjuna Manda (`@mnagarjuna303-ops`, Team Leader & Hindsight Memory Engineer)  
 **Branch:** `feature/memory`
 
 ## Purpose

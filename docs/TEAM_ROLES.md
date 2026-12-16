@@ -10,18 +10,23 @@ This document defines the confirmed four-member team, Git branches, owned direct
 
 | Member | Name | GitHub Username | Role | Branch | Owned Directories |
 |---|---|---|---|---|---|
-| **Member 1** | Nikhil | `@nikhilguptha07` | Repository Owner, Team Leader & Frontend Developer | `feature/frontend` | `frontend/` *(plus shared repo coordination & PR reviews)* |
+| **Member 1** | Nikhil | `@nikhilguptha07` | Repository Owner & Frontend Developer | `feature/frontend` | `frontend/` |
 | **Member 2** | Venky | `@kolaVenky123` | Backend & Groq AI Developer | `feature/backend` | `backend/` |
-| **Member 3** | Nagarjuna Manda | `@mnagarjuna303-ops` | Hindsight Memory & Learning Engineer | `feature/memory` | `memory/` |
-| **Member 4** | Suvarna Raju | `@suvarnarajukavadi-pixel` | Supabase, Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
+| **Member 3** | Nagarjuna Manda | `@mnagarjuna303-ops` | Team Leader & Hindsight Memory Engineer | `feature/memory` | `memory/` |
+| **Member 4** | Suvarna Raju | `@suvarnarajukavadi-pixel` | Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
+
+### Leadership & Governance Split
+- **Team Leader — Nagarjuna Manda (`@mnagarjuna303-ops`):** Responsible for team coordination, technical decisions, progress monitoring, integration planning, and final project demonstration.
+- **GitHub Repository Owner — Nikhil (`@nikhilguptha07`):** Remains the GitHub repository owner (`nikhilguptha07/SENTINEL-AI`), managing repository administration, collaborator access, and branch settings alongside Frontend development.
 
 ---
 
 ## Detailed Responsibilities
 
 ### Member 1 — Nikhil (`@nikhilguptha07`) | `feature/frontend`
+**Role:** Repository Owner & Frontend Developer  
 **Owned Directory:** `frontend/`  
-**Shared Leadership:** Coordinates `docs/`, integration decisions, branch merges, and pull request reviews.
+**Repository Ownership:** Remains the GitHub repository owner (`nikhilguptha07/SENTINEL-AI`), maintaining repository access, branch protections, and release merges.
 
 Core deliverables:
 - Incident Response Dashboard (React, TypeScript, Vite, Tailwind CSS, shadcn/ui, Lucide React, Recharts).
@@ -34,6 +39,7 @@ Core deliverables:
 - Frontend tests (`Vitest`) and Vercel deployment configuration.
 
 ### Member 2 — Venky (`@kolaVenky123`) | `feature/backend`
+**Role:** Backend & Groq AI Developer  
 **Owned Directory:** `backend/`
 
 Core deliverables:
@@ -46,7 +52,9 @@ Core deliverables:
 - Backend unit tests (`pytest`) with mocked providers + optional live tests (`@pytest.mark.live`).
 
 ### Member 3 — Nagarjuna Manda (`@mnagarjuna303-ops`) | `feature/memory`
-**Owned Directory:** `memory/`
+**Role:** Team Leader & Hindsight Memory Engineer  
+**Owned Directory:** `memory/`  
+**Team Leadership:** Leads team coordination, technical decisions, progress monitoring, cross-module integration planning, and the final project demonstration.
 
 Core deliverables:
 - Hindsight Cloud connection (`hindsight-client`, `https://api.hindsight.vectorize.io`).
@@ -59,6 +67,7 @@ Core deliverables:
 - Persistence & memory-improvement tests (`memory/tests/`).
 
 ### Member 4 — Suvarna Raju (`@suvarnarajukavadi-pixel`) | `feature/database`
+**Role:** Database, Integration & DevOps Engineer  
 **Owned Directories:** `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/`
 
 Core deliverables:
@@ -72,7 +81,7 @@ Core deliverables:
 
 ## Cross-Team Coordination Rules
 
-1. **Contract Changes:** Do not alter `docs/API_CONTRACT.md`, `memory/schemas.py`, or `database/migrations/` without notifying all affected owners and getting approval in a PR.
-2. **Pull Requests:** Every PR targets `develop` first. `main` receives tested integration merges from `develop`.
+1. **Contract & Technical Decisions:** Coordinate cross-module technical decisions and shared contract updates (`docs/API_CONTRACT.md`, `memory/schemas.py`, `database/migrations/`) with Team Leader `@mnagarjuna303-ops` and get PR approval before merging.
+2. **Pull Requests:** Every PR targets `develop` first. Integration planning into `main` is coordinated by `@mnagarjuna303-ops` with Repository Owner `@nikhilguptha07`.
 3. **No Direct Pushes:** Never push directly to `main` or `develop`.
 4. **Hindsight & Band AI Compliance:** Every member must use **Band AI Desktop** as required by HackWithHyderabad 4.0 and complete their individual submission deliverables (Article, Social Media post, Video) per `docs/HACKATHON_REQUIREMENTS.md`.

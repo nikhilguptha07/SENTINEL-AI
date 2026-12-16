@@ -1,5 +1,6 @@
 # Hackathon Demo Plan — SENTINEL AI
 
+**Demo Coordinator:** Nagarjuna Manda (`@mnagarjuna303-ops`, Team Leader)  
 **Goal:** Show judges within 60 seconds why stateless AI incident tools repeat mistakes, and how **SENTINEL AI + Hindsight** visibly improves across sessions from verified engineer feedback.
 
 ---
@@ -47,4 +48,4 @@ Synthetic payload fixtures live in `datasets/synthetic_incidents/payment_service
 ## Measurement Integrity Rule
 
 - Only report **observable differences** measured during the live demo run (e.g., `recalled_memory_count`, `evidence_reference_count`, presence of historical failed-fix warning, specific citation of Incident A).
-- Never fabricate fabricated MTTR percentages or unmeasured benchmark numbers.
+- Never fabricate MTTR percentages or unmeasured benchmark numbers.

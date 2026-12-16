@@ -8,12 +8,12 @@ Every AI coding agent (Google Antigravity or any other assistant) working in **S
 
 | Member | GitHub | Role | Branch | Owned Directories |
 |---|---|---|---|---|
-| Nikhil (Owner/Lead) | `nikhilguptha07` | Repository Owner, Team Leader & Frontend Developer | `feature/frontend` | `frontend/` |
+| Nikhil (Repo Owner) | `nikhilguptha07` | Repository Owner & Frontend Developer | `feature/frontend` | `frontend/` |
 | Venky | `kolaVenky123` | Backend & Groq AI Developer | `feature/backend` | `backend/` |
-| Nagarjuna Manda | `mnagarjuna303-ops` | Hindsight Memory & Learning Engineer | `feature/memory` | `memory/` |
-| Suvarna Raju | `suvarnarajukavadi-pixel` | Supabase, Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
+| Nagarjuna Manda (Team Leader) | `mnagarjuna303-ops` | Team Leader & Hindsight Memory Engineer | `feature/memory` | `memory/` |
+| Suvarna Raju | `suvarnarajukavadi-pixel` | Database, Integration & DevOps Engineer | `feature/database` | `database/`, `datasets/`, `scripts/`, `.github/`, `tests/integration/` |
 
-> **Note:** Directory ownership is a team collaboration convention supported by `.github/CODEOWNERS` and PR reviews—not an automatic technical lock in GitHub.
+> **Governance:** **Nagarjuna Manda (`@mnagarjuna303-ops`)** leads team coordination, technical decisions, progress monitoring, integration planning, and final project demonstration. **Nikhil (`@nikhilguptha07`)** remains the GitHub Repository Owner. Directory ownership is a team collaboration convention supported by `.github/CODEOWNERS` and PR reviews—not an automatic technical lock in GitHub.
 
 ---
 
@@ -23,7 +23,7 @@ Before editing any file, every agent MUST:
 1. **Inspect the repository** (`git status`, directory contents).
 2. **Read core documentation**: `README.md`, `AGENTS.md`, `docs/TEAM_ROLES.md`, `docs/API_CONTRACT.md`, and module-specific docs (`docs/MEMORY_DESIGN.md`, `docs/ARCHITECTURE.md`, `docs/SETUP.md`).
 3. **Verify the current Git branch** (`git branch --show-current`). Never edit or commit directly on `main` or `develop`.
-4. **Confirm assigned scope**: Work ONLY within the directory owned by the active developer/branch unless explicitly coordinating a shared change with `@nikhilguptha07`.
+4. **Confirm assigned scope**: Work ONLY within the directory owned by the active developer/branch unless explicitly coordinating a shared change with Team Leader `@mnagarjuna303-ops` and Repository Owner `@nikhilguptha07`.
 
 ---
 
