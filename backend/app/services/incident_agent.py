@@ -1,0 +1,547 @@
+"""Core SENTINEL AI agent orchestrating log analysis, Hindsight memory, Groq, and DB persistence."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from uuid import UUID, uuid4
+
+from backend.app.core.logging import log_audit_event
+from backend.app.core.sanitization import extract_log_signatures, redact_secrets
+from backend.app.repositories.base import IncidentRepository
+from backend.app.schemas.analysis import (
+    AnalysisResponse,
+    AnalyzeIncidentRequest,
+    EvidenceReference,
+    RecalledMemoryItem,
+    RecommendedAction,
+    RootCauseHypothesis,
+)
+from backend.app.schemas.common import (
+    AnalysisStatus,
+    EvidenceType,
+    IncidentStatus,
+    MemoryOperation,
+    Severity,
+    utc_now,
+)
+from backend.app.schemas.feedback import FeedbackCreateRequest, FeedbackResponse
+from backend.app.schemas.incidents import IncidentResponse
+from backend.app.schemas.memories import (
+    DemoCompareResponse,
+    IncidentMemoriesResponse,
+    ObservableDifferences,
+)
+from backend.app.services.groq_service import GroqIncidentAnalyzer, GroqProviderError
+from backend.app.services.memory_adapter import MemoryAdapter
+from memory import FeedbackMemoryPayload, MemoryOperationStatus, RecallQuery, ReflectQuery
+
+
+def _enum_val(value: Any) -> Any:
+    return getattr(value, "value", value)
+
+
+class IncidentAgentService:
+    """Coordinates incident analysis, feedback retention, and memory ON/OFF comparisons."""
+
+    def __init__(
+        self,
+        repository: IncidentRepository,
+        memory_adapter: MemoryAdapter,
+        groq_analyzer: GroqIncidentAnalyzer,
+    ) -> None:
+        self._repo = repository
+        self._memory = memory_adapter
+        self._groq = groq_analyzer
+
+    @staticmethod
+    def _build_memory_query(incident: IncidentResponse) -> str:
+        log_excerpt = redact_secrets(incident.error_logs)[:600]
+        return f"{incident.service_name} {incident.title} {incident.description[:300]} {log_excerpt}".strip()
+
+    @staticmethod
+    def _build_log_evidence(error_logs: str) -> list[EvidenceReference]:
+        sigs = extract_log_signatures(error_logs)
+        return [
+            EvidenceReference(
+                type=EvidenceType.LOG_SIGNATURE,
+                reference_id=item["reference_id"],
+                excerpt=item["excerpt"],
+                timestamp=item["timestamp"],
+            )
+            for item in sigs
+        ]
+
+    @staticmethod
+    def _normalize_service_name(service_name: str) -> str:
+        return re.sub(r"[\s_]+", "-", service_name.strip().lower()).strip("-")
+
+    @staticmethod
+    def _signature_kinds(error_logs: str) -> set[str]:
+        kinds: set[str] = set()
+        for sig in extract_log_signatures(error_logs):
+            ref_id = sig.get("reference_id", "")
+            parts = ref_id.split("_", 3)
+            if len(parts) == 4 and parts[3] != "excerpt":
+                kinds.add(parts[3])
+        return kinds
+
+    def _detect_duplicate_incidents(self, incident: IncidentResponse) -> list[str]:
+        """Identify active open/investigating incidents in the same org with matching service and log signatures."""
+        try:
+            candidates, _ = self._repo.list_incidents(
+                organization_ids=[incident.organization_id],
+                limit=50,
+                offset=0,
+            )
+        except Exception:
+            return []
+
+        target_service = self._normalize_service_name(incident.service_name)
+        target_sig_kinds = self._signature_kinds(incident.error_logs)
+        target_title_tokens = {
+            tok for tok in re.findall(r"[a-z0-9]{4,}", incident.title.lower())
+        }
+        advisories: list[str] = []
+
+        for item in candidates:
+            if item.incident_id == incident.incident_id:
+                continue
+            if _enum_val(item.status) not in (
+                IncidentStatus.OPEN.value,
+                IncidentStatus.INVESTIGATING.value,
+            ):
+                continue
+            if self._normalize_service_name(item.service_name) != target_service:
+                continue
+
+            other_full = self._repo.get_incident(item.incident_id)
+            if other_full is None or other_full.organization_id != incident.organization_id:
+                continue
+
+            other_sig_kinds = self._signature_kinds(other_full.error_logs)
+            if target_sig_kinds and other_sig_kinds:
+                if not (target_sig_kinds & other_sig_kinds):
+                    continue
+                advisories.append(
+                    f"Potential duplicate active incident on '{target_service}': {item.incident_id}."
+                )
+            else:
+                other_tokens = {
+                    tok for tok in re.findall(r"[a-z0-9]{4,}", item.title.lower())
+                }
+                union = target_title_tokens | other_tokens
+                similarity = (
+                    len(target_title_tokens & other_tokens) / len(union) if union else 0.0
+                )
+                if similarity >= 0.5:
+                    advisories.append(
+                        f"Potential duplicate active incident on '{target_service}': {item.incident_id}."
+                    )
+            if len(advisories) >= 2:
+                break
+        return advisories
+
+    def analyze_incident(
+        self,
+        incident: IncidentResponse,
+        request: AnalyzeIncidentRequest,
+        *,
+        persist: bool = True,
+    ) -> AnalysisResponse:
+        """Execute incident analysis with strict Memory ON/OFF isolation."""
+        warnings: list[str] = self._detect_duplicate_incidents(incident)
+        recalled_items: list[RecalledMemoryItem] = []
+        recalled_texts: list[str] = []
+        evidence_refs: list[EvidenceReference] = self._build_log_evidence(incident.error_logs)
+        reflection_insight: str | None = None
+        degraded_no_memory = False
+        org_id_str = str(incident.organization_id)
+        bank_id = self._memory.bank_id_for_org(org_id_str)
+
+        if request.memory_enabled:
+            query_text = self._build_memory_query(incident)
+            recall_res = self._memory.recall(
+                RecallQuery(
+                    organization_id=org_id_str,
+                    query=query_text,
+                    service_name=incident.service_name,
+                    max_results=request.max_recalled_memories,
+                    memory_enabled=True,
+                )
+            )
+            warnings.extend(recall_res.warnings)
+
+            if recall_res.status in (
+                MemoryOperationStatus.UNAVAILABLE,
+                MemoryOperationStatus.FAILED,
+            ):
+                degraded_no_memory = True
+            else:
+                for rec in recall_res.memories[: request.max_recalled_memories]:
+                    summary_text = redact_secrets(rec.text)[:400]
+                    recalled_items.append(
+                        RecalledMemoryItem(
+                            memory_id=rec.memory_id,
+                            incident_ref=rec.incident_ref,
+                            service_name=rec.service_name,
+                            summary=summary_text,
+                            outcome=rec.outcome,
+                            relevance_score=rec.relevance_score,
+                            verified=rec.verified,
+                            recorded_at=rec.recorded_at,
+                        )
+                    )
+                    recalled_texts.append(summary_text)
+                    evidence_refs.append(
+                        EvidenceReference(
+                            type=EvidenceType.HINDSIGHT_RECALL,
+                            reference_id=rec.memory_id,
+                            excerpt=summary_text[:280],
+                            timestamp=rec.recorded_at or utc_now(),
+                        )
+                    )
+                if persist:
+                    self._repo.save_memory_reference(
+                        organization_id=incident.organization_id,
+                        incident_id=incident.incident_id,
+                        bank_id=bank_id,
+                        operation=MemoryOperation.RECALL.value,
+                        hindsight_document_id=(
+                            recalled_items[0].memory_id if recalled_items else None
+                        ),
+                        verified=any(item.verified for item in recalled_items),
+                        summary=f"Recalled {len(recalled_items)} historical memory record(s).",
+                        metadata={"recalled_count": len(recalled_items)},
+                    )
+
+            if request.include_reflect and not degraded_no_memory:
+                reflect_res = self._memory.reflect(
+                    ReflectQuery(
+                        organization_id=org_id_str,
+                        query=query_text,
+                        service_name=incident.service_name,
+                        memory_enabled=True,
+                    )
+                )
+                warnings.extend(reflect_res.warnings)
+                if reflect_res.status in (
+                    MemoryOperationStatus.UNAVAILABLE,
+                    MemoryOperationStatus.FAILED,
+                ):
+                    degraded_no_memory = True
+                elif reflect_res.insight_text:
+                    reflection_insight = redact_secrets(reflect_res.insight_text)
+                    evidence_refs.append(
+                        EvidenceReference(
+                            type=EvidenceType.HINDSIGHT_REFLECT,
+                            reference_id=f"reflect_{uuid4().hex[:8]}",
+                            excerpt=reflection_insight[:280],
+                            timestamp=utc_now(),
+                        )
+                    )
+                    if persist:
+                        self._repo.save_memory_reference(
+                            organization_id=incident.organization_id,
+                            incident_id=incident.incident_id,
+                            bank_id=bank_id,
+                            operation=MemoryOperation.REFLECT.value,
+                            hindsight_document_id=None,
+                            verified=False,
+                            summary=reflection_insight[:280],
+                            metadata={},
+                        )
+
+        now = utc_now()
+        analysis_id = uuid4()
+
+        try:
+            groq_result = self._groq.analyze_incident(
+                title=incident.title,
+                service_name=incident.service_name,
+                environment=str(incident.environment),
+                reported_severity=(
+                    str(incident.reported_severity) if incident.reported_severity else None
+                ),
+                description=incident.description,
+                error_logs=incident.error_logs,
+                metadata=incident.metadata,
+                recalled_memories_text=recalled_texts,
+                reflection_insight=reflection_insight,
+                memory_enabled=request.memory_enabled,
+            )
+            warnings.extend(groq_result.warnings)
+            structured = groq_result.analysis
+
+            summary_with_uncertainty = structured.summary
+            if structured.uncertainty_explanation and (
+                structured.uncertainty_explanation.lower() not in structured.summary.lower()
+            ):
+                summary_with_uncertainty = (
+                    f"{structured.summary} Uncertainty: {structured.uncertainty_explanation}"
+                )
+
+            analysis_status = (
+                AnalysisStatus.DEGRADED_NO_MEMORY
+                if (request.memory_enabled and degraded_no_memory)
+                else AnalysisStatus.COMPLETED
+            )
+
+            analysis = AnalysisResponse(
+                analysis_id=analysis_id,
+                incident_id=incident.incident_id,
+                severity=structured.severity,
+                summary=summary_with_uncertainty,
+                root_cause_hypotheses=[
+                    RootCauseHypothesis(
+                        hypothesis=redact_secrets(h.hypothesis),
+                        confidence=h.confidence,
+                        is_verified=False,
+                        rationale=redact_secrets(h.rationale),
+                    )
+                    for h in structured.root_cause_hypotheses
+                ],
+                recommended_actions=[
+                    RecommendedAction(
+                        step=a.step,
+                        action=a.action,
+                        risk_level=a.risk_level,
+                        source=a.source,
+                    )
+                    for a in structured.recommended_actions
+                ],
+                recalled_memories=recalled_items if request.memory_enabled else [],
+                evidence_references=evidence_refs,
+                memory_enabled=request.memory_enabled,
+                analysis_status=analysis_status,
+                warnings=warnings,
+                model_used=groq_result.model_used,
+                created_at=now,
+            )
+        except GroqProviderError as exc:
+            warnings.append(exc.safe_message)
+            fallback_severity = incident.reported_severity or Severity.MEDIUM
+            analysis = AnalysisResponse(
+                analysis_id=analysis_id,
+                incident_id=incident.incident_id,
+                severity=fallback_severity,
+                summary=(
+                    "Automated Groq AI analysis could not complete; deterministic log signatures "
+                    "were extracted for engineer review."
+                ),
+                root_cause_hypotheses=[],
+                recommended_actions=[],
+                recalled_memories=recalled_items if request.memory_enabled else [],
+                evidence_references=evidence_refs,
+                memory_enabled=request.memory_enabled,
+                analysis_status=AnalysisStatus.FAILED,
+                warnings=warnings,
+                model_used=None,
+                created_at=now,
+            )
+
+        if persist:
+            saved = self._repo.save_analysis(incident.organization_id, analysis)
+            if _enum_val(saved.analysis_status) != AnalysisStatus.FAILED.value:
+                new_status = (
+                    IncidentStatus.INVESTIGATING.value
+                    if _enum_val(incident.status) == IncidentStatus.OPEN.value
+                    else None
+                )
+                self._repo.update_incident_after_analysis(
+                    incident.incident_id,
+                    classified_severity=str(_enum_val(saved.severity)),
+                    new_status=new_status,
+                )
+            log_audit_event(
+                "incident.analyzed",
+                incident_id=incident.incident_id,
+                organization_id=incident.organization_id,
+                analysis_id=saved.analysis_id,
+                analysis_status=saved.analysis_status,
+                memory_enabled=saved.memory_enabled,
+                model_used=saved.model_used,
+            )
+            return saved
+        return analysis
+
+    def process_feedback(
+        self,
+        incident: IncidentResponse,
+        user_id: UUID,
+        payload: FeedbackCreateRequest,
+    ) -> FeedbackResponse:
+        """Persist engineer feedback and retain verified outcomes in Hindsight when enabled."""
+        warnings: list[str] = []
+        memory_retained = False
+        memory_reference_id: str | None = None
+        org_id_str = str(incident.organization_id)
+        bank_id = self._memory.bank_id_for_org(org_id_str)
+
+        if payload.retain_in_memory:
+            retain_res = self._memory.retain_feedback(
+                FeedbackMemoryPayload(
+                    organization_id=org_id_str,
+                    incident_id=str(incident.incident_id),
+                    service_name=incident.service_name,
+                    environment=str(incident.environment),
+                    symptoms=f"{incident.title}. {incident.description[:400]}",
+                    outcome=str(payload.outcome),
+                    confirmed_root_cause=payload.confirmed_root_cause,
+                    successful_fix=payload.successful_fix,
+                    failed_fixes=payload.failed_fixes,
+                    engineer_notes=payload.engineer_notes,
+                )
+            )
+            warnings.extend(retain_res.warnings)
+            if retain_res.status == MemoryOperationStatus.SUCCESS:
+                memory_retained = True
+                memory_reference_id = retain_res.document_id
+
+        feedback_record = self._repo.save_feedback(
+            organization_id=incident.organization_id,
+            incident_id=incident.incident_id,
+            user_id=user_id,
+            payload=payload,
+            retained_in_memory=memory_retained,
+        )
+
+        if _enum_val(payload.outcome) == "resolved":
+            self._repo.update_incident_status(
+                incident.incident_id,
+                IncidentStatus.RESOLVED.value,
+            )
+
+        if memory_retained:
+            mem_ref = self._repo.save_memory_reference(
+                organization_id=incident.organization_id,
+                incident_id=incident.incident_id,
+                feedback_id=feedback_record.feedback_id,
+                bank_id=bank_id,
+                operation=MemoryOperation.RETAIN.value,
+                hindsight_document_id=memory_reference_id,
+                verified=True,
+                summary="Confirmed root cause and remediation feedback retained in Hindsight.",
+                metadata={"outcome": str(payload.outcome)},
+            )
+            if memory_reference_id is None:
+                memory_reference_id = str(mem_ref.memory_reference_id)
+
+        log_audit_event(
+            "incident.feedback_submitted",
+            incident_id=incident.incident_id,
+            organization_id=incident.organization_id,
+            feedback_id=feedback_record.feedback_id,
+            outcome=feedback_record.outcome,
+            memory_retained=memory_retained,
+        )
+        return FeedbackResponse(
+            feedback_id=feedback_record.feedback_id,
+            incident_id=incident.incident_id,
+            outcome=feedback_record.outcome,
+            memory_retained=memory_retained,
+            memory_reference_id=memory_reference_id,
+            warnings=warnings,
+            created_at=feedback_record.created_at,
+        )
+
+    def get_incident_memories(
+        self,
+        incident: IncidentResponse,
+        *,
+        refresh: bool = False,
+    ) -> IncidentMemoriesResponse:
+        """Return stored memory references and optional live recall/reflect trace."""
+        org_id_str = str(incident.organization_id)
+        bank_id = self._memory.bank_id_for_org(org_id_str)
+        items = self._repo.list_memory_references(incident.incident_id)
+        live_recall: list[RecalledMemoryItem] | None = None
+        live_reflect: str | None = None
+        warnings: list[str] = []
+
+        if refresh:
+            query_text = self._build_memory_query(incident)
+            recall_res = self._memory.recall(
+                RecallQuery(
+                    organization_id=org_id_str,
+                    query=query_text,
+                    service_name=incident.service_name,
+                    max_results=5,
+                    memory_enabled=True,
+                )
+            )
+            warnings.extend(recall_res.warnings)
+            live_recall = [
+                RecalledMemoryItem(
+                    memory_id=rec.memory_id,
+                    incident_ref=rec.incident_ref,
+                    service_name=rec.service_name,
+                    summary=redact_secrets(rec.text)[:400],
+                    outcome=rec.outcome,
+                    relevance_score=rec.relevance_score,
+                    verified=rec.verified,
+                    recorded_at=rec.recorded_at,
+                )
+                for rec in recall_res.memories
+            ]
+            reflect_res = self._memory.reflect(
+                ReflectQuery(
+                    organization_id=org_id_str,
+                    query=query_text,
+                    service_name=incident.service_name,
+                    memory_enabled=True,
+                )
+            )
+            warnings.extend(reflect_res.warnings)
+            if reflect_res.insight_text:
+                live_reflect = redact_secrets(reflect_res.insight_text)
+
+        return IncidentMemoriesResponse(
+            incident_id=incident.incident_id,
+            bank_id=bank_id,
+            items=items,
+            live_recall=live_recall,
+            live_reflect=live_reflect,
+            warnings=warnings,
+        )
+
+    def compare_memory_modes(
+        self,
+        incident: IncidentResponse,
+        *,
+        include_reflect: bool = True,
+    ) -> DemoCompareResponse:
+        """Run stateless (memory OFF) and memory-augmented (memory ON) analyses on the same incident."""
+        without_memory = self.analyze_incident(
+            incident,
+            AnalyzeIncidentRequest(
+                memory_enabled=False,
+                include_reflect=False,
+                max_recalled_memories=5,
+            ),
+            persist=False,
+        )
+        with_memory = self.analyze_incident(
+            incident,
+            AnalyzeIncidentRequest(
+                memory_enabled=True,
+                include_reflect=include_reflect,
+                max_recalled_memories=5,
+            ),
+            persist=False,
+        )
+        had_reflection = any(
+            _enum_val(ref.type) == EvidenceType.HINDSIGHT_REFLECT.value
+            for ref in with_memory.evidence_references
+        )
+        return DemoCompareResponse(
+            incident_id=incident.incident_id,
+            without_memory=without_memory,
+            with_memory=with_memory,
+            observable_differences=ObservableDifferences(
+                recalled_memory_count=len(with_memory.recalled_memories),
+                evidence_reference_count=len(with_memory.evidence_references),
+                had_reflection_insight=had_reflection,
+            ),
+            generated_at=utc_now(),
+        )

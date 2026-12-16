@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -24,6 +25,9 @@ class Settings(BaseSettings):
 
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
     groq_model: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
+    groq_fallback_model: str = Field(default="qwen/qwen3-32b", alias="GROQ_FALLBACK_MODEL")
+    groq_timeout_seconds: float = Field(default=30.0, alias="GROQ_TIMEOUT_SECONDS", ge=1.0, le=120.0)
+    groq_max_retries: int = Field(default=2, alias="GROQ_MAX_RETRIES", ge=0, le=5)
 
     hindsight_api_key: str = Field(default="", alias="HINDSIGHT_API_KEY")
     hindsight_base_url: str = Field(
@@ -31,10 +35,18 @@ class Settings(BaseSettings):
         alias="HINDSIGHT_BASE_URL",
     )
     hindsight_bank_id: str = Field(default="sentinel-default-org", alias="HINDSIGHT_BANK_ID")
+    memory_adapter_mode: Literal["hindsight", "mock"] = Field(
+        default="hindsight",
+        alias="MEMORY_ADAPTER_MODE",
+    )
 
     supabase_url: str = Field(default="", alias="SUPABASE_URL")
     supabase_anon_key: str = Field(default="", alias="SUPABASE_ANON_KEY")
     supabase_service_role_key: str = Field(default="", alias="SUPABASE_SERVICE_ROLE_KEY")
+    storage_backend_mode: Literal["auto", "supabase", "memory"] = Field(
+        default="auto",
+        alias="STORAGE_BACKEND_MODE",
+    )
 
     model_config = SettingsConfigDict(
         env_file=str(_BACKEND_ENV_FILE),

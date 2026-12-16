@@ -1,0 +1,82 @@
+"""FastAPI dependency providers for repositories, memory adapters, Groq, and auth."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from uuid import UUID
+
+from fastapi import Depends
+
+from backend.app.core.config import Settings, get_settings
+from backend.app.core.errors import AppError
+from backend.app.core.security import AuthenticatedUser
+from backend.app.repositories.base import IncidentRepository
+from backend.app.repositories.memory_repo import InMemoryIncidentRepository
+from backend.app.repositories.supabase_repo import SupabaseIncidentRepository
+from backend.app.services.groq_service import GroqIncidentAnalyzer
+from backend.app.services.incident_agent import IncidentAgentService
+from backend.app.services.memory_adapter import (
+    HindsightMemoryAdapter,
+    MemoryAdapter,
+    MockMemoryAdapter,
+)
+
+
+@lru_cache(maxsize=1)
+def _get_shared_in_memory_repo() -> InMemoryIncidentRepository:
+    return InMemoryIncidentRepository()
+
+
+@lru_cache(maxsize=1)
+def _get_shared_mock_memory_adapter() -> MockMemoryAdapter:
+    return MockMemoryAdapter()
+
+
+def get_repository(settings: Settings = Depends(get_settings)) -> IncidentRepository:
+    """Resolve the active transactional repository (Supabase or in-memory fallback)."""
+    if settings.storage_backend_mode == "supabase":
+        return SupabaseIncidentRepository(settings=settings)
+    if settings.storage_backend_mode == "memory":
+        return _get_shared_in_memory_repo()
+    if settings.supabase_configured:
+        return SupabaseIncidentRepository(settings=settings)
+    return _get_shared_in_memory_repo()
+
+
+def get_memory_adapter(settings: Settings = Depends(get_settings)) -> MemoryAdapter:
+    """Resolve the Hindsight memory adapter (real ``memory/`` package or temporary mock)."""
+    if settings.memory_adapter_mode == "mock":
+        return _get_shared_mock_memory_adapter()
+    return HindsightMemoryAdapter(settings=settings)
+
+
+def get_groq_analyzer(settings: Settings = Depends(get_settings)) -> GroqIncidentAnalyzer:
+    """Provide the Groq structured analysis service."""
+    return GroqIncidentAnalyzer(settings=settings)
+
+
+def get_incident_agent(
+    repository: IncidentRepository = Depends(get_repository),
+    memory_adapter: MemoryAdapter = Depends(get_memory_adapter),
+    groq_analyzer: GroqIncidentAnalyzer = Depends(get_groq_analyzer),
+) -> IncidentAgentService:
+    """Build the core SENTINEL AI incident agent service."""
+    return IncidentAgentService(
+        repository=repository,
+        memory_adapter=memory_adapter,
+        groq_analyzer=groq_analyzer,
+    )
+
+
+def require_org_membership(
+    repository: IncidentRepository,
+    user: AuthenticatedUser,
+    organization_id: UUID,
+) -> None:
+    """Enforce tenant membership or raise ``403 Forbidden``."""
+    if not repository.is_org_member(user.user_id, organization_id):
+        raise AppError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="You do not have access to this organization.",
+        )
