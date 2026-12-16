@@ -1,0 +1,19 @@
+{
+  "generated": true,
+  "status": "compiled_blender_4_2_9",
+  "seed": 20260401,
+  "scriptEntrypoint": "frontend/blender/build_all_assets.py",
+  "assets": {
+    "hero_workstation": "/models/hero_workstation.glb",
+    "digital_investigation": "/models/digital_investigation.glb",
+    "sentinel_logo_shield": "/models/sentinel_logo_shield.glb",
+    "secure_gateway": "/models/secure_gateway.glb",
+    "hindsight_memory": "/models/hindsight_memory.glb",
+    "sim_phishing": "/models/sim_phishing.glb",
+    "sim_brute_force": "/models/sim_brute_force.glb",
+    "sim_malware": "/models/sim_malware.glb",
+    "sim_account_compromise": "/models/sim_account_compromise.glb",
+    "sim_data_breach": "/models/sim_data_breach.glb",
+    "sim_ddos": "/models/sim_ddos.glb"
+  }
+}

@@ -1,6 +1,7 @@
+import type { AxiosInstance } from "axios";
+import { assertJsonObject, createSentinelHttpClient, SentinelApiError } from "@/services/httpClient";
 import type {
   AnalyzeIncidentRequest,
-  ApiErrorEnvelope,
   CreateIncidentRequest,
   DemoCompareRequest,
   DemoCompareResponse,
@@ -16,6 +17,8 @@ import type {
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
 } from "@/types/api";
+
+export { SentinelApiError };
 
 export interface ListIncidentsParams {
   organization_id?: string;
@@ -44,155 +47,125 @@ export interface SentinelApiClient {
   getMetrics(organizationId?: string): Promise<OperationalMetricsResponse>;
 }
 
-export class SentinelApiError extends Error {
-  status: number;
-  code: string;
-  details?: Record<string, unknown>;
-  requestId?: string;
-
-  constructor(
-    message: string,
-    status: number,
-    code = "API_ERROR",
-    details?: Record<string, unknown>,
-    requestId?: string,
-  ) {
-    super(message);
-    this.name = "SentinelApiError";
-    this.status = status;
-    this.code = code;
-    this.details = details;
-    this.requestId = requestId;
+function assertContract(condition: boolean, endpoint: string): void {
+  if (!condition) {
+    throw new SentinelApiError(
+      `Unexpected payload shape from ${endpoint} (endpoint does not match SENTINEL API contract).`,
+      502,
+      "INCOMPATIBLE_BACKEND",
+    );
   }
 }
 
 export class HttpSentinelApiClient implements SentinelApiClient {
-  private readonly baseUrl: string;
-  private readonly getAccessToken: () => string | null;
+  private readonly http: AxiosInstance;
 
   constructor(baseUrl: string, getAccessToken: () => string | null) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.getAccessToken = getAccessToken;
+    const rawTimeout = Number(import.meta.env.VITE_API_TIMEOUT_MS ?? "15000");
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 15000;
+    this.http = createSentinelHttpClient(baseUrl, getAccessToken, timeoutMs);
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, requireAuth = true): Promise<T> {
-    const headers = new Headers(init.headers);
-    if (!headers.has("Content-Type") && init.body) {
-      headers.set("Content-Type", "application/json");
-    }
-
-    if (requireAuth) {
-      const token = this.getAccessToken();
-      if (token) {
-        headers.set("Authorization", `Bearer ${token}`);
-      }
-    }
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
-
-    try {
-      const response = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        headers,
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        let parsedError: ApiErrorEnvelope | null = null;
-        try {
-          parsedError = (await response.json()) as ApiErrorEnvelope;
-        } catch {
-          parsedError = null;
-        }
-        throw new SentinelApiError(
-          parsedError?.error?.message ?? `Request failed with status ${response.status}`,
-          response.status,
-          parsedError?.error?.code ?? "HTTP_ERROR",
-          parsedError?.error?.details,
-          parsedError?.error?.request_id,
-        );
-      }
-
-      return (await response.json()) as T;
-    } catch (error) {
-      if (error instanceof SentinelApiError) {
-        throw error;
-      }
-      if (error instanceof DOMException && error.name === "AbortError") {
-        throw new SentinelApiError("Backend request timed out after 15s.", 504, "TIMEOUT");
-      }
-      throw new SentinelApiError(
-        error instanceof Error ? error.message : "Network error connecting to SENTINEL backend.",
-        0,
-        "NETWORK_ERROR",
-      );
-    } finally {
-      clearTimeout(timeoutId);
-    }
+  async getHealth(): Promise<HealthResponse> {
+    const { data } = await this.http.get<HealthResponse>("/health");
+    const obj = assertJsonObject(data, "/health");
+    const checks = obj.checks as Record<string, unknown> | undefined;
+    assertContract(
+      typeof obj.service === "string" &&
+        obj.service.toLowerCase().includes("sentinel") &&
+        Boolean(checks && typeof checks.memory_module_importable === "boolean"),
+      "GET /health",
+    );
+    return data;
   }
 
-  getHealth(): Promise<HealthResponse> {
-    return this.request<HealthResponse>("/health", { method: "GET" }, false);
+  async listIncidents(params: ListIncidentsParams = {}): Promise<IncidentListResponse> {
+    const { data } = await this.http.get<IncidentListResponse>("/api/v1/incidents", { params });
+    const obj = assertJsonObject(data, "/api/v1/incidents");
+    assertContract(Array.isArray(obj.items), "GET /api/v1/incidents");
+    return data;
   }
 
-  listIncidents(params: ListIncidentsParams = {}): Promise<IncidentListResponse> {
-    const search = new URLSearchParams();
-    if (params.organization_id) search.set("organization_id", params.organization_id);
-    if (params.service_name) search.set("service_name", params.service_name);
-    if (params.status) search.set("status", params.status);
-    if (params.severity) search.set("severity", params.severity);
-    if (params.limit !== undefined) search.set("limit", String(params.limit));
-    if (params.offset !== undefined) search.set("offset", String(params.offset));
-    const qs = search.toString();
-    return this.request<IncidentListResponse>(`/api/v1/incidents${qs ? `?${qs}` : ""}`);
+  async getIncidentDetail(incidentId: string): Promise<IncidentDetailResponse> {
+    const { data } = await this.http.get<IncidentDetailResponse>(
+      `/api/v1/incidents/${incidentId}`,
+    );
+    const obj = assertJsonObject(data, "/api/v1/incidents/{id}");
+    assertContract(typeof obj.incident_id === "string", "GET /api/v1/incidents/{id}");
+    return data;
   }
 
-  getIncidentDetail(incidentId: string): Promise<IncidentDetailResponse> {
-    return this.request<IncidentDetailResponse>(`/api/v1/incidents/${incidentId}`);
+  async createIncident(payload: CreateIncidentRequest): Promise<Incident> {
+    const { data } = await this.http.post<Incident>("/api/v1/incidents", payload);
+    const obj = assertJsonObject(data, "POST /api/v1/incidents");
+    assertContract(typeof obj.incident_id === "string", "POST /api/v1/incidents");
+    return data;
   }
 
-  createIncident(payload: CreateIncidentRequest): Promise<Incident> {
-    return this.request<Incident>("/api/v1/incidents", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-  }
-
-  analyzeIncident(
+  async analyzeIncident(
     incidentId: string,
     payload: AnalyzeIncidentRequest,
   ): Promise<IncidentAnalysisResponse> {
-    return this.request<IncidentAnalysisResponse>(`/api/v1/incidents/${incidentId}/analyze`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    const { data } = await this.http.post<IncidentAnalysisResponse>(
+      `/api/v1/incidents/${incidentId}/analyze`,
+      payload,
+    );
+    const obj = assertJsonObject(data, "POST /api/v1/incidents/{id}/analyze");
+    assertContract(
+      typeof obj.incident_id === "string" && Array.isArray(obj.root_cause_hypotheses),
+      "POST /api/v1/incidents/{id}/analyze",
+    );
+    return data;
   }
 
-  submitFeedback(
+  async submitFeedback(
     incidentId: string,
     payload: SubmitFeedbackRequest,
   ): Promise<SubmitFeedbackResponse> {
-    return this.request<SubmitFeedbackResponse>(`/api/v1/incidents/${incidentId}/feedback`, {
-      method: "POST",
-      body: JSON.stringify(payload),
+    const { data } = await this.http.post<SubmitFeedbackResponse>(
+      `/api/v1/incidents/${incidentId}/feedback`,
+      payload,
+    );
+    const obj = assertJsonObject(data, "POST /api/v1/incidents/{id}/feedback");
+    assertContract(typeof obj.feedback_id === "string", "POST /api/v1/incidents/{id}/feedback");
+    return data;
+  }
+
+  async getIncidentMemories(
+    incidentId: string,
+    refresh = false,
+  ): Promise<IncidentMemoriesResponse> {
+    const { data } = await this.http.get<IncidentMemoriesResponse>(
+      `/api/v1/incidents/${incidentId}/memories`,
+      { params: refresh ? { refresh: true } : undefined },
+    );
+    const obj = assertJsonObject(data, "GET /api/v1/incidents/{id}/memories");
+    assertContract(
+      typeof obj.incident_id === "string" && Array.isArray(obj.items),
+      "GET /api/v1/incidents/{id}/memories",
+    );
+    return data;
+  }
+
+  async compareDemo(payload: DemoCompareRequest): Promise<DemoCompareResponse> {
+    const { data } = await this.http.post<DemoCompareResponse>("/api/v1/demo/compare", payload);
+    const obj = assertJsonObject(data, "POST /api/v1/demo/compare");
+    assertContract(
+      typeof obj.incident_id === "string" && Boolean(obj.without_memory && obj.with_memory),
+      "POST /api/v1/demo/compare",
+    );
+    return data;
+  }
+
+  async getMetrics(organizationId?: string): Promise<OperationalMetricsResponse> {
+    const { data } = await this.http.get<OperationalMetricsResponse>("/api/v1/metrics", {
+      params: organizationId ? { organization_id: organizationId } : undefined,
     });
-  }
-
-  getIncidentMemories(incidentId: string, refresh = false): Promise<IncidentMemoriesResponse> {
-    const qs = refresh ? "?refresh=true" : "";
-    return this.request<IncidentMemoriesResponse>(`/api/v1/incidents/${incidentId}/memories${qs}`);
-  }
-
-  compareDemo(payload: DemoCompareRequest): Promise<DemoCompareResponse> {
-    return this.request<DemoCompareResponse>("/api/v1/demo/compare", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-  }
-
-  getMetrics(organizationId?: string): Promise<OperationalMetricsResponse> {
-    const qs = organizationId ? `?organization_id=${encodeURIComponent(organizationId)}` : "";
-    return this.request<OperationalMetricsResponse>(`/api/v1/metrics${qs}`);
+    const obj = assertJsonObject(data, "GET /api/v1/metrics");
+    assertContract(
+      typeof obj.total_incidents === "number" && Boolean(obj.severity_breakdown),
+      "GET /api/v1/metrics",
+    );
+    return data;
   }
 }

@@ -96,7 +96,7 @@ export function FeedbackPage() {
             ) : null}
 
             <div className="space-y-1.5">
-              <label htmlFor="feedback-incident" className="text-xs font-medium text-slate-300">
+              <label htmlFor="feedback-incident" className="text-xs font-medium text-secondary">
                 Incident
               </label>
               <Select
@@ -114,7 +114,7 @@ export function FeedbackPage() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <label htmlFor="feedback-outcome" className="text-xs font-medium text-slate-300">
+                <label htmlFor="feedback-outcome" className="text-xs font-medium text-secondary">
                   Resolution Outcome
                 </label>
                 <Select
@@ -128,10 +128,10 @@ export function FeedbackPage() {
                 </Select>
               </div>
 
-              <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 px-3 py-2">
+              <div className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-canvas/70 px-3 py-2">
                 <div>
-                  <p className="text-xs font-medium text-slate-200">Helpful AI Analysis?</p>
-                  <p className="text-[11px] text-slate-400">Tracks recommendation quality</p>
+                  <p className="text-xs font-medium text-primary">Helpful AI Analysis?</p>
+                  <p className="text-[11px] text-secondary">Tracks recommendation quality</p>
                 </div>
                 <Switch
                   id="feedback-helpful"
@@ -143,7 +143,7 @@ export function FeedbackPage() {
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="confirmed-root-cause" className="text-xs font-medium text-slate-300">
+              <label htmlFor="confirmed-root-cause" className="text-xs font-medium text-secondary">
                 Confirmed Root Cause (Verified by Engineer)
               </label>
               <Textarea
@@ -156,7 +156,7 @@ export function FeedbackPage() {
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="successful-fix" className="text-xs font-medium text-slate-300">
+              <label htmlFor="successful-fix" className="text-xs font-medium text-secondary">
                 Successful Resolution Steps
               </label>
               <Textarea
@@ -169,7 +169,7 @@ export function FeedbackPage() {
             </div>
 
             <div className="space-y-2">
-              <label htmlFor="failed-fix-input" className="text-xs font-medium text-slate-300">
+              <label htmlFor="failed-fix-input" className="text-xs font-medium text-secondary">
                 Failed Fixes (Anti-Patterns to Remember & Avoid)
               </label>
               <div className="flex gap-2">
@@ -189,7 +189,7 @@ export function FeedbackPage() {
                   {failedFixes.map((fix, idx) => (
                     <li
                       key={idx}
-                      className="flex items-center justify-between gap-2 rounded border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200"
+                      className="flex items-center justify-between gap-2 rounded border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-800 dark:text-rose-200"
                     >
                       <span>{fix}</span>
                       <button
@@ -198,7 +198,7 @@ export function FeedbackPage() {
                         onClick={() =>
                           setFailedFixes((prev) => prev.filter((_, i) => i !== idx))
                         }
-                        className="text-rose-300 hover:text-white"
+                        className="text-rose-700 hover:text-primary dark:text-rose-300"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -209,7 +209,7 @@ export function FeedbackPage() {
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="engineer-notes" className="text-xs font-medium text-slate-300">
+              <label htmlFor="engineer-notes" className="text-xs font-medium text-secondary">
                 Verification Notes
               </label>
               <Input
@@ -222,10 +222,10 @@ export function FeedbackPage() {
 
             <div className="flex items-center justify-between rounded-xl border border-teal-500/30 bg-teal-500/5 p-3.5">
               <div>
-                <p className="text-xs font-semibold text-teal-200">
+                <p className="text-xs font-semibold text-teal-800 dark:text-teal-200">
                   Retain Verified Outcome in Hindsight Memory
                 </p>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-secondary">
                   Stores redacted incident resolution in org-scoped Hindsight bank
                 </p>
               </div>
@@ -257,36 +257,36 @@ export function FeedbackPage() {
         </CardHeader>
         <CardContent className="space-y-3">
           {!detail || detail.feedback_history.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-navy-700 p-6 text-center text-xs text-slate-400">
+            <p className="rounded-lg border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-secondary">
               No engineer feedback has been recorded for this incident yet.
             </p>
           ) : (
             detail.feedback_history.map((fb) => (
               <div
                 key={fb.feedback_id}
-                className="space-y-2 rounded-lg border border-navy-700 bg-navy-950/70 p-3.5 text-xs"
+                className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-canvas/70 p-3.5 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
                   <Badge variant={fb.outcome === "resolved" ? "teal" : "amber"}>
                     {fb.outcome.toUpperCase()}
                   </Badge>
-                  <span className="font-mono text-[11px] text-slate-500">
+                  <span className="font-mono text-[11px] text-secondary">
                     {formatTimestamp(fb.created_at)}
                   </span>
                 </div>
                 {fb.confirmed_root_cause ? (
-                  <p className="text-slate-100">
+                  <p className="text-primary">
                     <strong>Root Cause:</strong> {fb.confirmed_root_cause}
                   </p>
                 ) : null}
                 {fb.successful_fix ? (
-                  <p className="flex items-start gap-1.5 text-emerald-300">
+                  <p className="flex items-start gap-1.5 text-emerald-700 dark:text-emerald-300">
                     <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>{fb.successful_fix}</span>
                   </p>
                 ) : null}
                 {fb.failed_fixes.length > 0 ? (
-                  <p className="text-rose-300">
+                  <p className="text-rose-700 dark:text-rose-300">
                     <strong>Failed Fixes:</strong> {fb.failed_fixes.join("; ")}
                   </p>
                 ) : null}

@@ -1,22 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import {
-  AlertTriangle,
+  Activity,
   Brain,
   CheckCircle2,
   GitCompare,
-  MessageSquarePlus,
-  Play,
-  ShieldAlert,
-  Terminal,
+  ShieldCheck,
+  Sparkles,
 } from "lucide-react";
 import { EmptyState } from "@/components/common/EmptyState";
 import { SeverityBadge, StatusBadge } from "@/components/common/SeverityBadge";
-import { Alert } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
+import { EvidenceCard } from "@/components/shared/EvidenceCard";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Select,
+} from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
 import { formatConfidence, formatTimestamp, shortId } from "@/lib/utils";
 
@@ -28,12 +32,9 @@ export function IncidentAnalysisPage() {
     setSelectedIncidentId,
     loadIncidentDetail,
     runAnalysis,
-    setActivePage,
     actionLoading,
+    setActivePage,
   } = useSentinelStore();
-
-  const [memoryEnabled, setMemoryEnabled] = useState(true);
-  const [includeReflect, setIncludeReflect] = useState(true);
 
   const detail = incidentDetails[selectedIncidentId];
   const analysis = detail?.latest_analysis ?? null;
@@ -44,23 +45,14 @@ export function IncidentAnalysisPage() {
     }
   }, [detail, loadIncidentDetail, selectedIncidentId]);
 
-  const handleAnalyze = async () => {
-    if (!selectedIncidentId) return;
-    await runAnalysis(selectedIncidentId, {
-      memory_enabled: memoryEnabled,
-      include_reflect: includeReflect,
-      max_recalled_memories: 5,
-    });
-  };
-
   return (
     <div className="space-y-5">
       {/* Control Bar */}
-      <Card>
-        <CardContent className="flex flex-col gap-4 pt-5 lg:flex-row lg:items-center lg:justify-between">
+      <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <CardContent className="flex flex-col gap-4 pt-5 lg:flex-row lg:items-end lg:justify-between">
           <div className="flex-1 space-y-1.5">
-            <label htmlFor="analysis-incident-select" className="text-xs font-medium text-slate-400">
-              Select Incident for AI Triage
+            <label htmlFor="analysis-incident-select" className="text-xs font-medium text-secondary">
+              Target Incident
             </label>
             <Select
               id="analysis-incident-select"
@@ -75,46 +67,41 @@ export function IncidentAnalysisPage() {
             </Select>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2.5 rounded-lg border border-navy-700 bg-navy-950/70 px-3 py-2">
-              <Switch
-                id="analysis-memory-toggle"
-                checked={memoryEnabled}
-                onCheckedChange={setMemoryEnabled}
-                label="Toggle Hindsight memory"
-              />
-              <div>
-                <p className="text-xs font-semibold text-white">
-                  Hindsight {memoryEnabled ? "ON" : "OFF"}
-                </p>
-                <p className="text-[10px] text-slate-400">
-                  {memoryEnabled ? "Uses Recall & Reflect" : "Stateless baseline"}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2.5 rounded-lg border border-navy-700 bg-navy-950/70 px-3 py-2">
-              <Switch
-                id="analysis-reflect-toggle"
-                checked={includeReflect}
-                disabled={!memoryEnabled}
-                onCheckedChange={setIncludeReflect}
-                label="Include Hindsight Reflect"
-              />
-              <span className="text-xs font-medium text-slate-300">Reflect</span>
-            </div>
-
-            <Button onClick={() => void handleAnalyze()} disabled={actionLoading || !selectedIncidentId}>
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{actionLoading ? "Analyzing..." : "Run Analysis"}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              loading={actionLoading}
+              onClick={() =>
+                selectedIncidentId &&
+                void runAnalysis(selectedIncidentId, {
+                  memory_enabled: true,
+                  include_reflect: true,
+                  max_recalled_memories: 5,
+                })
+              }
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Analyze with Hindsight ON</span>
             </Button>
 
             <Button
-              variant="teal"
-              onClick={() => setActivePage("compare")}
-              disabled={!selectedIncidentId}
+              size="sm"
+              variant="outline"
+              loading={actionLoading}
+              onClick={() =>
+                selectedIncidentId &&
+                void runAnalysis(selectedIncidentId, {
+                  memory_enabled: false,
+                  include_reflect: false,
+                  max_recalled_memories: 0,
+                })
+              }
             >
-              <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Run Stateless (OFF)</span>
+            </Button>
+
+            <Button size="sm" variant="outline" onClick={() => setActivePage("compare")}>
+              <GitCompare className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
               <span>Compare ON/OFF</span>
             </Button>
           </div>
@@ -123,291 +110,185 @@ export function IncidentAnalysisPage() {
 
       {!detail ? (
         <EmptyState
-          icon={Terminal}
-          title="No incident selected"
-          description="Select an existing incident above or submit a new incident to inspect logs and run AI triage."
+          icon={Activity}
+          title="Select or submit an incident"
+          description="Choose an active incident above to inspect context, run AI synthesis, and view Hindsight evidence."
         />
       ) : (
-        <div className="grid gap-5 xl:grid-cols-12">
-          {/* Incident Logs & Metadata */}
-          <Card className="xl:col-span-5">
-            <CardHeader>
+        <div className="grid gap-5 lg:grid-cols-12">
+          {/* Column 1: Incident Context & Raw Telemetry */}
+          <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)] lg:col-span-4">
+            <CardHeader className="border-b border-[var(--border-subtle)] pb-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <SeverityBadge severity={detail.classified_severity ?? detail.reported_severity} />
-                <StatusBadge status={detail.status} />
+                <span className="font-mono text-xs text-muted">
+                  #{shortId(detail.incident_id)}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <SeverityBadge severity={detail.classified_severity ?? detail.reported_severity} />
+                  <StatusBadge status={detail.status} />
+                </div>
               </div>
-              <CardTitle className="pt-2 text-base">{detail.title}</CardTitle>
-              <CardDescription className="font-mono">
-                {detail.service_name} · {detail.environment} · ID {shortId(detail.incident_id)}
+              <CardTitle className="mt-2 font-display text-lg font-medium text-primary">
+                {detail.title}
+              </CardTitle>
+              <CardDescription className="font-mono text-xs text-secondary">
+                {detail.service_name} · {detail.environment} · {formatTimestamp(detail.created_at)}
               </CardDescription>
             </CardHeader>
 
-            <CardContent className="space-y-4">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Description
-                </p>
-                <p className="mt-1.5 text-sm leading-relaxed text-slate-200">{detail.description}</p>
+            <CardContent className="space-y-4 pt-4">
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-secondary">Incident Summary</p>
+                <p className="text-xs leading-relaxed text-primary">{detail.description}</p>
               </div>
 
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Metadata
-                </p>
-                <div className="mt-1.5 flex flex-wrap gap-2">
-                  {Object.entries(detail.metadata).map(([k, v]) => (
-                    <Badge key={k} variant="neutral" className="font-mono text-[11px]">
-                      {k}: {v}
-                    </Badge>
-                  ))}
+              {detail.metadata && Object.keys(detail.metadata).length > 0 ? (
+                <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
+                  <p className="text-xs font-medium text-secondary">Context Metadata</p>
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    {Object.entries(detail.metadata).map(([k, v]) => (
+                      <div
+                        key={k}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] px-2.5 py-1.5"
+                      >
+                        <p className="font-mono text-[10px] text-muted">{k}</p>
+                        <p className="truncate font-mono text-xs text-primary">{v}</p>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              ) : null}
 
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Error Logs
-                </p>
-                <pre className="mt-1.5 max-h-72 overflow-auto rounded-lg border border-navy-700 bg-navy-950 p-3 font-mono text-[11px] leading-relaxed text-cyan-200">
+              <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
+                <p className="text-xs font-medium text-secondary">Observed Error Stream</p>
+                <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[#0E1014] p-3 font-mono text-[11px] leading-relaxed text-[#D0D5DF]">
                   {detail.error_logs}
                 </pre>
-              </div>
-
-              <div className="flex items-center justify-between border-t border-navy-700/60 pt-3 text-[11px] text-slate-400">
-                <span>Created {formatTimestamp(detail.created_at)}</span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setActivePage("feedback")}
-                >
-                  <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Submit Feedback</span>
-                </Button>
               </div>
             </CardContent>
           </Card>
 
-          {/* AI Analysis Panel */}
-          <div className="space-y-5 xl:col-span-7">
-            {!analysis ? (
-              <Card>
-                <CardContent className="pt-6">
-                  <EmptyState
-                    icon={Brain}
-                    title="Analysis not run yet for this incident"
-                    description="Click Run Analysis above to generate Groq hypotheses and retrieve Hindsight historical memories."
-                    action={
-                      <Button onClick={() => void handleAnalyze()} disabled={actionLoading}>
-                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Run Analysis Now</span>
-                      </Button>
-                    }
-                  />
-                </CardContent>
-              </Card>
-            ) : (
-              <>
-                {analysis.warnings.length > 0 ? (
-                  <Alert variant="warning" title="Analysis Notice">
-                    <ul className="list-disc space-y-1 pl-4">
-                      {analysis.warnings.map((w, idx) => (
-                        <li key={idx}>{w}</li>
-                      ))}
-                    </ul>
-                  </Alert>
+          {/* Column 2: AI Diagnosis Hypotheses & Controlled Response Queue */}
+          <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)] lg:col-span-4">
+            <CardHeader className="border-b border-[var(--border-subtle)] pb-4">
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="font-display text-base font-medium text-primary">
+                  Synthesis & Response Actions
+                </CardTitle>
+                {analysis ? (
+                  <Badge variant={analysis.memory_enabled ? "indigo" : "neutral"}>
+                    {analysis.memory_enabled ? "Memory ON" : "Memory OFF"}
+                  </Badge>
                 ) : null}
+              </div>
+              <CardDescription className="text-xs text-secondary">
+                AI hypotheses stay labeled until verified by an engineer
+              </CardDescription>
+            </CardHeader>
 
-                <Card>
-                  <CardHeader>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <CardTitle>Diagnosis Summary</CardTitle>
-                        <Badge variant={analysis.memory_enabled ? "teal" : "neutral"}>
-                          {analysis.memory_enabled ? "Hindsight ON" : "Hindsight OFF"}
-                        </Badge>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Badge
-                          variant={
-                            analysis.analysis_status === "completed"
-                              ? "emerald"
-                              : analysis.analysis_status === "degraded_no_memory"
-                                ? "amber"
-                                : "rose"
-                          }
-                        >
-                          {analysis.analysis_status}
-                        </Badge>
-                        {analysis.model_used ? (
-                          <span className="font-mono text-[11px] text-slate-400">
-                            {analysis.model_used}
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
-                  </CardHeader>
-                  <CardContent>
-                    <p className="text-sm leading-relaxed text-slate-100">{analysis.summary}</p>
-                  </CardContent>
-                </Card>
+            <CardContent className="space-y-4 pt-4">
+              {!analysis ? (
+                <EmptyState
+                  icon={Sparkles}
+                  title="Analysis not run yet"
+                  description="Run analysis above to generate root-cause hypotheses and risk-tiered actions."
+                />
+              ) : (
+                <>
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5 text-xs leading-relaxed text-primary">
+                    {analysis.summary}
+                  </div>
 
-                {/* Root Cause Hypotheses */}
-                <Card>
-                  <CardHeader>
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <CardTitle>Root Cause Hypotheses</CardTitle>
-                        <CardDescription>
-                          AI hypotheses remain unverified until confirmed by an engineer
-                        </CardDescription>
-                      </div>
-                      <Badge variant="amber">
-                        <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                        <span>Needs Verification</span>
-                      </Badge>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    {analysis.root_cause_hypotheses.map((hyp, index) => (
+                  <div className="space-y-2.5">
+                    <p className="text-xs font-medium text-secondary">Root-Cause Hypotheses</p>
+                    {analysis.root_cause_hypotheses.map((hyp, idx) => (
                       <div
-                        key={index}
-                        className="rounded-lg border border-navy-700 bg-navy-950/70 p-3.5"
+                        key={idx}
+                        className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <Badge variant={hyp.is_verified ? "teal" : "amber"}>
-                            {hyp.is_verified ? "VERIFIED ROOT CAUSE" : "UNVERIFIED HYPOTHESIS"}
+                        <div className="flex items-center justify-between gap-2">
+                          <Badge variant={hyp.is_verified ? "emerald" : "amber"}>
+                            {hyp.is_verified ? "Verified Precedent" : "Unverified Hypothesis"}
                           </Badge>
-                          <span className="font-mono text-xs text-cyan-300">
+                          <span className="font-mono text-[11px] text-secondary">
                             Confidence {formatConfidence(hyp.confidence)}
                           </span>
                         </div>
-                        <p className="mt-2 text-sm font-medium text-white">{hyp.hypothesis}</p>
-                        <p className="mt-1 text-xs text-slate-400">{hyp.rationale}</p>
+                        <p className="font-medium text-primary">{hyp.hypothesis}</p>
+                        <p className="text-secondary">{hyp.rationale}</p>
                       </div>
                     ))}
-                  </CardContent>
-                </Card>
+                  </div>
 
-                {/* Recommended Actions */}
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Recommended Remediation Steps</CardTitle>
-                    <CardDescription>
-                      No commands are auto-executed on infrastructure; review risk tags before acting
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
+                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-medium text-secondary">Recommended Actions</p>
+                      <Button size="sm" variant="ghost" onClick={() => setActivePage("response")}>
+                        <ShieldCheck className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                        <span>Response Queue</span>
+                      </Button>
+                    </div>
                     {analysis.recommended_actions.map((step) => (
                       <div
                         key={step.step}
-                        className="flex items-start gap-3 rounded-lg border border-navy-700 bg-navy-950/60 p-3.5"
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
                       >
-                        <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-cyan-500/40 bg-cyan-500/15 font-mono text-xs font-bold text-cyan-300">
-                          {step.step}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] text-muted">Step {step.step}</span>
+                          <Badge
+                            variant={step.risk_level === "safe_read_only" ? "cyan" : "amber"}
+                          >
+                            {step.risk_level === "safe_read_only"
+                              ? "Safe Read-Only"
+                              : "Approval Required"}
+                          </Badge>
                         </div>
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <p className="text-sm text-slate-100">{step.action}</p>
-                          <div className="flex flex-wrap gap-2">
-                            <Badge
-                              variant={step.risk_level === "safe_read_only" ? "teal" : "amber"}
-                            >
-                              {step.risk_level === "safe_read_only" ? (
-                                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                              ) : (
-                                <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-                              )}
-                              <span>
-                                {step.risk_level === "safe_read_only"
-                                  ? "Safe Read-Only"
-                                  : "Requires Engineer Approval"}
-                              </span>
-                            </Badge>
-                            <Badge variant="neutral">Source: {step.source}</Badge>
-                          </div>
-                        </div>
+                        <p className="mt-1.5 font-medium text-primary">{step.action}</p>
                       </div>
                     ))}
-                  </CardContent>
-                </Card>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
 
-                {/* Recalled Memories & Supporting Evidence */}
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Supporting Hindsight Memory Evidence</CardTitle>
-                    <CardDescription>
-                      Traceable historical incidents & Reflect synthesis cited during diagnosis
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    {!analysis.memory_enabled ? (
-                      <Alert variant="info" title="Hindsight Memory Disabled">
-                        Memory was turned OFF for this run. Hindsight Recall and Reflect were not
-                        called, so zero historical memories were retrieved.
-                      </Alert>
-                    ) : analysis.recalled_memories.length === 0 ? (
-                      <EmptyState
-                        icon={Brain}
-                        title="No matching historical memories found"
-                        description="Once engineers submit verified feedback on incidents, Hindsight retains lessons for future recalls."
-                      />
-                    ) : (
-                      <>
-                        {analysis.recalled_memories.map((mem) => (
-                          <div
-                            key={mem.memory_id}
-                            className="rounded-lg border border-teal-500/30 bg-teal-500/5 p-3.5"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-mono text-xs text-teal-300">
-                                {mem.memory_id} · Incident {shortId(mem.incident_ref)}
-                              </span>
-                              <div className="flex items-center gap-2">
-                                <Badge variant={mem.verified ? "teal" : "neutral"}>
-                                  {mem.verified ? "Verified Outcome" : "Unverified"}
-                                </Badge>
-                                <span className="font-mono text-xs text-slate-300">
-                                  Relevance {formatConfidence(mem.relevance_score)}
-                                </span>
-                              </div>
-                            </div>
-                            <p className="mt-2 text-sm text-slate-100">{mem.summary}</p>
-                            {mem.failed_fixes && mem.failed_fixes.length > 0 ? (
-                              <p className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200">
-                                <strong>Avoid Failed Fix:</strong> {mem.failed_fixes[0]}
-                              </p>
-                            ) : null}
-                          </div>
-                        ))}
+          {/* Column 3: Hindsight Recalled Evidence & Warnings */}
+          <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)] lg:col-span-4">
+            <CardHeader className="border-b border-[var(--border-subtle)] pb-4">
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2 font-display text-base font-medium text-primary">
+                  <Brain className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <span>Hindsight Evidence</span>
+                </CardTitle>
+                <Button size="sm" variant="outline" onClick={() => setActivePage("feedback")}>
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Verify & Retain</span>
+                </Button>
+              </div>
+              <CardDescription className="text-xs text-secondary">
+                Strict precedent citations retrieved from Hindsight Cloud
+              </CardDescription>
+            </CardHeader>
 
-                        {analysis.evidence_references.length > 0 ? (
-                          <div className="space-y-2 border-t border-navy-700/70 pt-3">
-                            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                              Evidence Citations
-                            </p>
-                            {analysis.evidence_references.map((ev, idx) => (
-                              <div
-                                key={`${ev.reference_id}-${idx}`}
-                                className="rounded border border-navy-700 bg-navy-950/70 p-2.5 text-xs"
-                              >
-                                <div className="flex items-center justify-between font-mono text-[11px] text-cyan-300">
-                                  <span>
-                                    {ev.type} ({ev.reference_id})
-                                  </span>
-                                  <span className="text-slate-500">
-                                    {formatTimestamp(ev.timestamp)}
-                                  </span>
-                                </div>
-                                <p className="mt-1 text-slate-300">{ev.excerpt}</p>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                      </>
-                    )}
-                  </CardContent>
-                </Card>
-              </>
-            )}
-          </div>
+            <CardContent className="space-y-3 pt-4">
+              {!analysis ? (
+                <p className="text-xs text-secondary">Run incident analysis to populate evidence citations.</p>
+              ) : !analysis.memory_enabled ? (
+                <Alert variant="warning" title="Hindsight Bypassed (memory_enabled = false)">
+                  Zero historical incidents were retrieved or fabricated during this stateless run.
+                  Enable Hindsight Memory ON above to pull verified precedents.
+                </Alert>
+              ) : analysis.recalled_memories.length === 0 ? (
+                <Alert variant="info" title="0 Historical Matches Returned">
+                  Hindsight scanned the organization bank and found no prior matching incident yet.
+                </Alert>
+              ) : (
+                analysis.recalled_memories.map((mem) => (
+                  <EvidenceCard key={mem.memory_id} memory={mem} />
+                ))
+              )}
+            </CardContent>
+          </Card>
         </div>
       )}
     </div>

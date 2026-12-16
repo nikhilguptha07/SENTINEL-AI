@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { PAGE_TO_PATH, PATH_TO_PAGE } from "@/app/routes";
 import { type AppPage, SentinelContext } from "@/hooks/useSentinelStore";
 import {
   type AuthUserProfile,
   DEFAULT_DEMO_ORG_ID,
   getSupabaseClient,
+  isMockFallbackAllowed,
   isSupabaseConfigured,
   sessionToProfile,
 } from "@/lib/supabase";
@@ -26,21 +29,44 @@ import type {
 } from "@/types/api";
 
 export function SentinelProvider({ children }: { children: ReactNode }) {
-  const [activePage, setActivePage] = useState<AppPage>("overview");
-  const [user, setUser] = useState<AuthUserProfile | null>(() => ({
-    id: "11111111-2222-3333-4444-555555555555",
-    email: "nikhil@sentinel-ops.local",
-    fullName: "Nikhil (Demo Operator)",
-    organizationId: DEFAULT_DEMO_ORG_ID,
-    organizationName: "SENTINEL Ops Demo Org",
-    authSource: "demo_local",
-    accessToken: null,
-  }));
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const activePage: AppPage = PATH_TO_PAGE[location.pathname] ?? "overview";
+
+  const setActivePage = useCallback(
+    (page: AppPage) => {
+      const targetPath = PAGE_TO_PATH[page] ?? "/dashboard";
+      if (location.pathname !== targetPath) {
+        navigate(targetPath);
+      }
+    },
+    [location.pathname, navigate],
+  );
+
+  const mockAllowed = isMockFallbackAllowed();
+  const [user, setUser] = useState<AuthUserProfile | null>(() =>
+    mockAllowed && !isSupabaseConfigured()
+      ? {
+          id: "11111111-2222-3333-4444-555555555555",
+          email: "nikhil@sentinel-ops.local",
+          fullName: "Nikhil (Demo Operator)",
+          organizationId: DEFAULT_DEMO_ORG_ID,
+          organizationName: "SENTINEL Ops Demo Org",
+          authSource: "demo_local",
+          accessToken: null,
+        }
+      : null,
+  );
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured());
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [adapterMode, setAdapterModeState] = useState<AdapterMode>("auto");
-  const [dataOrigin, setDataOrigin] = useState<DataSourceOrigin>("mock_adapter");
+  const [adapterMode, setAdapterModeState] = useState<AdapterMode>(
+    mockAllowed ? "auto" : "live",
+  );
+  const [dataOrigin, setDataOrigin] = useState<DataSourceOrigin>(
+    mockAllowed ? "mock_adapter" : "live_backend",
+  );
   const [backendHealth, setBackendHealth] = useState<HealthResponse | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
@@ -62,8 +88,8 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
   const service = useMemo(() => {
     const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
-    return new SentinelService(apiBaseUrl, () => tokenRef.current, adapterMode);
-  }, [adapterMode]);
+    return new SentinelService(apiBaseUrl, () => tokenRef.current, adapterMode, mockAllowed);
+  }, [adapterMode, mockAllowed]);
 
   useEffect(() => {
     const client = getSupabaseClient();
@@ -278,26 +304,29 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     [loadIncidentDetail, refreshDashboard, service],
   );
 
-  const signInWithEmail = useCallback(async (email: string, password: string): Promise<boolean> => {
-    setAuthError(null);
-    const client = getSupabaseClient();
-    if (!client) {
-      setAuthError("Supabase public keys are not configured in frontend/.env — use Demo Mode.");
-      return false;
-    }
-    setAuthLoading(true);
-    const { data, error } = await client.auth.signInWithPassword({ email, password });
-    setAuthLoading(false);
-    if (error) {
-      setAuthError(error.message);
-      return false;
-    }
-    if (data.session) {
-      setUser(sessionToProfile(data.session));
-      setActivePage("overview");
-    }
-    return true;
-  }, []);
+  const signInWithEmail = useCallback(
+    async (email: string, password: string): Promise<boolean> => {
+      setAuthError(null);
+      const client = getSupabaseClient();
+      if (!client) {
+        setAuthError("Supabase public keys are not configured in frontend/.env — use Demo Mode.");
+        return false;
+      }
+      setAuthLoading(true);
+      const { data, error } = await client.auth.signInWithPassword({ email, password });
+      setAuthLoading(false);
+      if (error) {
+        setAuthError(error.message);
+        return false;
+      }
+      if (data.session) {
+        setUser(sessionToProfile(data.session));
+        setActivePage("overview");
+      }
+      return true;
+    },
+    [setActivePage],
+  );
 
   const signUpWithEmail = useCallback(
     async (email: string, password: string, fullName: string): Promise<boolean> => {
@@ -332,22 +361,29 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       }
       return true;
     },
-    [],
+    [setActivePage],
   );
 
-  const continueInDemoMode = useCallback((email = "nikhil@sentinel-ops.local") => {
-    setAuthError(null);
-    setUser({
-      id: "11111111-2222-3333-4444-555555555555",
-      email,
-      fullName: "Nikhil (Demo Operator)",
-      organizationId: DEFAULT_DEMO_ORG_ID,
-      organizationName: "SENTINEL Ops Demo Org",
-      authSource: "demo_local",
-      accessToken: null,
-    });
-    setActivePage("overview");
-  }, []);
+  const continueInDemoMode = useCallback(
+    (email = "nikhil@sentinel-ops.local") => {
+      if (!mockAllowed) {
+        setAuthError("Local demo authentication is disabled in production builds.");
+        return;
+      }
+      setAuthError(null);
+      setUser({
+        id: "11111111-2222-3333-4444-555555555555",
+        email,
+        fullName: "Nikhil (Demo Operator)",
+        organizationId: DEFAULT_DEMO_ORG_ID,
+        organizationName: "SENTINEL Ops Demo Org",
+        authSource: "demo_local",
+        accessToken: null,
+      });
+      setActivePage("overview");
+    },
+    [mockAllowed, setActivePage],
+  );
 
   const signOut = useCallback(async () => {
     const client = getSupabaseClient();
@@ -356,7 +392,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     }
     setUser(null);
     setActivePage("auth");
-  }, []);
+  }, [setActivePage]);
 
   const resetMockDemo = useCallback(async () => {
     service.mockClient.reset();

@@ -1,11 +1,10 @@
-import { CheckCircle2, RefreshCw, RotateCcw, Server, ShieldCheck, XCircle } from "lucide-react";
-import { Alert } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select } from "@/components/ui/select";
+import { CheckCircle2, RefreshCw, RotateCcw, Server, ShieldCheck, Sliders, XCircle } from "lucide-react";
+import { MotionPreferences } from "@/components/shared/MotionPreferences";
+import { SoundToggle } from "@/components/shared/SoundToggle";
+import { ThemeToggle } from "@/components/shared/ThemeToggle";
+import { Alert, Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Select } from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
-import { getPublicConfigSummary } from "@/lib/supabase";
+import { getPublicConfigSummary, isMockFallbackAllowed } from "@/lib/supabase";
 import type { AdapterMode } from "@/types/api";
 
 function CheckStatusBadge({ ok }: { ok: boolean }) {
@@ -34,13 +33,45 @@ export function SettingsPage() {
   } = useSentinelStore();
 
   const publicConfig = getPublicConfigSummary();
+  const mockAllowed = isMockFallbackAllowed();
 
   return (
     <div className="mx-auto max-w-4xl space-y-5">
-      <Card>
+      {/* Experience, Theme, Audio & Adaptive Rendering */}
+      <Card variant="holographic">
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-cyan-400" aria-hidden="true" />
+            <Sliders className="h-4 w-4 text-accent" aria-hidden="true" />
+            <span>Experience, Audio & Adaptive 3D Preferences</span>
+          </CardTitle>
+          <CardDescription>
+            Audio is muted by default and unlocks only upon user interaction. Preferences persist in
+            browser storage.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-4">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-primary">Theme & Cinematic Audio Controls</p>
+              <p className="text-[11px] text-secondary">
+                Switch Dark/Light 60-30-10 theme and manage sound volume.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <ThemeToggle />
+              <SoundToggle showVolumeSlider />
+            </div>
+          </div>
+
+          <MotionPreferences />
+        </CardContent>
+      </Card>
+
+      {/* Backend API Mode */}
+      <Card variant="elevated">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-accent" aria-hidden="true" />
             <span>API Integration & Adapter Mode</span>
           </CardTitle>
           <CardDescription>
@@ -51,17 +82,24 @@ export function SettingsPage() {
         <CardContent className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label htmlFor="adapter-mode-select" className="text-xs font-medium text-slate-300">
+              <label htmlFor="adapter-mode-select" className="text-xs font-medium text-secondary">
                 API Client Mode
               </label>
               <Select
                 id="adapter-mode-select"
                 value={adapterMode}
+                disabled={!mockAllowed}
                 onChange={(e) => setAdapterMode(e.target.value as AdapterMode)}
               >
-                <option value="auto">Auto (Prefer Live API, fallback to Mock)</option>
-                <option value="live">Live Backend API Only</option>
-                <option value="mock">Mock Demo Adapter Only</option>
+                {mockAllowed ? (
+                  <>
+                    <option value="auto">Auto (Prefer Live API, fallback to Mock)</option>
+                    <option value="live">Live Backend API Only</option>
+                    <option value="mock">Mock Demo Adapter Only</option>
+                  </>
+                ) : (
+                  <option value="live">Live Backend API Only (Production Safe)</option>
+                )}
               </Select>
             </div>
 
@@ -91,7 +129,8 @@ export function SettingsPage() {
         </CardContent>
       </Card>
 
-      <Card>
+      {/* Health Diagnostics */}
+      <Card variant="glass">
         <CardHeader>
           <CardTitle>Backend `/health` Diagnostics</CardTitle>
           <CardDescription>
@@ -99,52 +138,57 @@ export function SettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-2">
-          <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs">
             <span>Service</span>
-            <span className="font-mono text-cyan-300">{backendHealth?.service ?? "unknown"}</span>
+            <span className="font-mono text-accent">
+              {backendHealth?.service ?? "unknown"}
+            </span>
           </div>
-          <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Environment</span>
-            <span className="font-mono text-slate-200">
+            <span className="font-mono text-primary">
               {backendHealth?.environment ?? "unknown"}
             </span>
           </div>
-          <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Shared Memory Package</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks.memory_module_importable)} />
+            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.memory_module_importable)} />
           </div>
-          <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Groq LLM Configured</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks.groq_configured)} />
+            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.groq_configured)} />
           </div>
-          <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Hindsight Cloud Configured</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks.hindsight_configured)} />
+            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.hindsight_configured)} />
           </div>
-          <div className="flex items-center justify-between rounded-lg border border-navy-700 bg-navy-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Supabase Backend Configured</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks.supabase_configured)} />
+            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.supabase_configured)} />
           </div>
         </CardContent>
       </Card>
 
-      <Card>
+      {/* Security Guarantee */}
+      <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-teal-400" aria-hidden="true" />
+            <ShieldCheck className="h-4 w-4 text-emerald-500" aria-hidden="true" />
             <span>Client Security & Public Configuration</span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="space-y-2 text-xs text-slate-300">
+        <CardContent className="space-y-2 text-xs text-primary">
           <p>
             <strong>Frontend Public URL:</strong>{" "}
-            <code className="font-mono text-cyan-300">{publicConfig.supabaseUrlPreview}</code>
+            <code className="font-mono text-accent">
+              {publicConfig.supabaseUrlPreview}
+            </code>
           </p>
           <p>
             <strong>Active Organization:</strong>{" "}
-            <code className="font-mono text-slate-200">{user?.organizationId ?? "None"}</code>
+            <code className="font-mono text-secondary">{user?.organizationId ?? "None"}</code>
           </p>
-          <p className="text-slate-400">
+          <p className="text-secondary">
             Security guarantee: Server-side privileged credentials (Groq, Hindsight, and Supabase
             service-role keys) are strictly excluded from browser code and{" "}
             <code>VITE_*</code> environment variables.

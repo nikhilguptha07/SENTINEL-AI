@@ -24,6 +24,12 @@ export type AppPage =
   | "memory"
   | "compare"
   | "feedback"
+  | "response"
+  | "monitoring"
+  | "ai-analyst"
+  | "assets"
+  | "reports"
+  | "simulations"
   | "auth"
   | "settings";
 

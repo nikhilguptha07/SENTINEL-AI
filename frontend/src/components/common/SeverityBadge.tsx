@@ -11,12 +11,12 @@ import type { IncidentStatus, Severity } from "@/types/api";
 
 const SEVERITY_META: Record<
   Severity,
-  { label: string; variant: "rose" | "amber" | "cyan" | "emerald"; Icon: typeof AlertOctagon }
+  { label: string; variant: "rose" | "amber" | "gold" | "cyan"; Icon: typeof AlertOctagon }
 > = {
   critical: { label: "CRITICAL", variant: "rose", Icon: AlertOctagon },
   high: { label: "HIGH", variant: "amber", Icon: AlertTriangle },
-  medium: { label: "MEDIUM", variant: "cyan", Icon: Info },
-  low: { label: "LOW", variant: "emerald", Icon: CheckCircle2 },
+  medium: { label: "MEDIUM", variant: "gold", Icon: Info },
+  low: { label: "LOW", variant: "cyan", Icon: CheckCircle2 },
 };
 
 const STATUS_META: Record<

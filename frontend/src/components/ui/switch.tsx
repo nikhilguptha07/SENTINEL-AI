@@ -19,8 +19,10 @@ export function Switch({ checked, onCheckedChange, id, label, disabled }: Switch
       disabled={disabled}
       onClick={() => onCheckedChange(!checked)}
       className={cn(
-        "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 disabled:cursor-not-allowed disabled:opacity-50",
-        checked ? "border-teal-400/50 bg-teal-500/80" : "border-navy-700 bg-navy-800",
+        "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:cursor-not-allowed disabled:opacity-50",
+        checked
+          ? "border-accent bg-accent"
+          : "border-[var(--border-strong)] bg-surface-elevated",
       )}
     >
       <span

@@ -37,16 +37,19 @@ export interface ServiceCallResult<T> {
 export class SentinelService {
   private readonly liveClient: HttpSentinelApiClient;
   readonly mockClient: MockSentinelApiClient;
+  private readonly allowMockFallback: boolean;
   private mode: AdapterMode;
 
   constructor(
     baseUrl: string,
     getAccessToken: () => string | null,
     initialMode: AdapterMode = "auto",
+    allowMockFallback = true,
   ) {
     this.liveClient = new HttpSentinelApiClient(baseUrl, getAccessToken);
     this.mockClient = new MockSentinelApiClient();
-    this.mode = initialMode;
+    this.allowMockFallback = allowMockFallback;
+    this.mode = !allowMockFallback && initialMode !== "live" ? "live" : initialMode;
   }
 
   getMode(): AdapterMode {
@@ -54,20 +57,31 @@ export class SentinelService {
   }
 
   setMode(mode: AdapterMode): void {
+    if (!this.allowMockFallback && mode !== "live") {
+      this.mode = "live";
+      return;
+    }
     this.mode = mode;
   }
 
   private shouldFallback(error: unknown): boolean {
-    if (this.mode !== "auto") return false;
+    if (!this.allowMockFallback || this.mode !== "auto") return false;
     if (!(error instanceof SentinelApiError)) return true;
-    // Network unreachable, timeout, or unimplemented backend endpoint while backend is in progress.
-    return error.status === 0 || error.status === 404 || error.status === 501 || error.status >= 502;
+    // Network unreachable, timeout, method mismatch from an unrelated local port-8000 host,
+    // or unimplemented backend endpoint while backend is in progress.
+    return (
+      error.status === 0 ||
+      error.status === 404 ||
+      error.status === 405 ||
+      error.status === 501 ||
+      error.status >= 502
+    );
   }
 
   private async execute<T>(
     operation: (client: SentinelApiClient) => Promise<T>,
   ): Promise<ServiceCallResult<T>> {
-    if (this.mode === "mock") {
+    if (this.mode === "mock" && this.allowMockFallback) {
       return {
         data: await operation(this.mockClient),
         origin: "mock_adapter",

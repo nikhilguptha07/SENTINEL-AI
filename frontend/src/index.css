@@ -2,33 +2,188 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+html.dark {
+  color-scheme: dark;
+  --bg-canvas-rgb: 16 17 20;           /* #101114 */
+  --bg-shadow-deep-rgb: 22 23 27;      /* #16171B */
+  --bg-surface-rgb: 32 34 40;          /* #202228 */
+  --bg-elevated-rgb: 41 44 51;         /* #292C33 */
+  --bg-gunmetal-rgb: 22 23 27;         /* #16171B */
+  --accent-primary-rgb: 129 140 248;   /* #818CF8 Titanium Indigo */
+  --accent-btn-rgb: 79 70 229;         /* #4F46E5 Primary Action */
+  --accent-hover-rgb: 99 102 241;      /* #6366F1 Hover */
+  --accent-fg-rgb: 255 255 255;        /* #FFFFFF */
+  --intel-primary-rgb: 184 190 201;    /* #B8BEC9 Titanium Silver */
+  --text-primary-rgb: 244 245 247;     /* #F4F5F7 */
+  --text-secondary-rgb: 161 167 179;   /* #A1A7B3 */
+  --text-muted-rgb: 133 139 151;       /* #858B97 */
+
+  --bg-canvas: #101114;
+  --bg-secondary: #16171B;
+  --bg-shadow-deep: #16171B;
+  --bg-surface: #202228;
+  --bg-elevated: #292C33;
+  --bg-gunmetal: #16171B;
+  --accent-primary: #818CF8;
+  --accent-btn: #4F46E5;
+  --accent-button: #4F46E5;
+  --accent-secondary: #B8BEC9;
+  --text-primary: #F4F5F7;
+  --text-secondary: #A1A7B3;
+  --text-muted: #858B97;
+
+  --surface-glass: rgba(32, 34, 40, 0.90);
+  --surface-glass-strong: rgba(32, 34, 40, 0.96);
+  --surface-floating: rgba(22, 23, 27, 0.92);
+  --surface-highlight: rgba(255, 255, 255, 0.03);
+  --border-subtle: #30333A;
+  --border-strong: #3E424B;
+  --border-accent: rgba(129, 140, 248, 0.42);
+
+  --shadow-ambient: 0 4px 16px rgba(0, 0, 0, 0.28);
+  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --shadow-accent: 0 2px 10px rgba(79, 70, 229, 0.16);
+}
+
+html.light {
+  color-scheme: light;
+  --bg-canvas-rgb: 245 246 248;        /* #F5F6F8 */
+  --bg-shadow-deep-rgb: 233 235 240;   /* #E9EBF0 */
+  --bg-surface-rgb: 255 255 255;       /* #FFFFFF */
+  --bg-elevated-rgb: 233 235 240;      /* #E9EBF0 */
+  --bg-gunmetal-rgb: 233 235 240;      /* #E9EBF0 */
+  --accent-primary-rgb: 79 70 229;     /* #4F46E5 */
+  --accent-btn-rgb: 79 70 229;         /* #4F46E5 */
+  --accent-hover-rgb: 67 56 202;       /* #4338CA */
+  --accent-fg-rgb: 255 255 255;        /* #FFFFFF */
+  --intel-primary-rgb: 80 87 102;
+  --text-primary-rgb: 23 25 31;        /* #17191F */
+  --text-secondary-rgb: 80 87 102;     /* #505766 */
+  --text-muted-rgb: 107 114 128;
+
+  --bg-canvas: #F5F6F8;
+  --bg-secondary: #E9EBF0;
+  --bg-shadow-deep: #E9EBF0;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #E9EBF0;
+  --bg-gunmetal: #E9EBF0;
+  --accent-primary: #4F46E5;
+  --accent-btn: #4F46E5;
+  --accent-button: #4F46E5;
+  --accent-secondary: #505766;
+  --text-primary: #17191F;
+  --text-secondary: #505766;
+  --text-muted: #6B7280;
+
+  --surface-glass: rgba(255, 255, 255, 0.94);
+  --surface-glass-strong: #FFFFFF;
+  --surface-floating: rgba(255, 255, 255, 0.95);
+  --surface-highlight: rgba(23, 25, 31, 0.02);
+  --border-subtle: #DCE0E7;
+  --border-strong: #C9CFD9;
+  --border-accent: rgba(79, 70, 229, 0.35);
+
+  --shadow-ambient: 0 2px 10px rgba(23, 25, 31, 0.05);
+  --shadow-elevated: 0 8px 24px rgba(23, 25, 31, 0.08);
+  --shadow-accent: 0 2px 8px rgba(79, 70, 229, 0.14);
+}
+
 @layer base {
   html {
-    color-scheme: dark;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
   }
 
   body {
-    font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
-    background-color: #050912;
-    color: #f1f5f9;
-  }
-
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: #1c2a49 #0a101e;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    min-height: 100vh;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 }
 
-@keyframes pulse-subtle {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.55;
+/* Restrained solid matte / subtle frosted architectural surfaces — zero heavy neon borders or radial floods */
+.glass-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-ambient);
+}
+
+.glass-elevated {
+  background: var(--surface-glass-strong);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-elevated);
+}
+
+.glass-floating {
+  background: var(--surface-floating);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-elevated);
+}
+
+.glass-holographic {
+  background: linear-gradient(180deg, var(--bg-surface) 0%, var(--bg-shadow-deep) 100%);
+  border: 1px solid var(--border-accent);
+  box-shadow: var(--shadow-ambient);
+}
+
+.sentinel-grid-bg {
+  background-color: var(--bg-canvas);
+}
+
+@keyframes sentinel-float {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-2px); }
+}
+
+@keyframes sentinel-neural-orbit {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes sentinel-neural-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@keyframes sentinel-shield-energy {
+  0% { stroke-dashoffset: 48; opacity: 0.4; }
+  50% { opacity: 0.85; }
+  100% { stroke-dashoffset: 0; opacity: 0.4; }
+}
+
+.animate-sentinel-float {
+  animation: sentinel-float 6s ease-in-out infinite;
+}
+.animate-neural-orbit {
+  transform-origin: center;
+  animation: sentinel-neural-orbit 28s linear infinite;
+}
+.animate-neural-pulse {
+  transform-origin: center;
+  animation: sentinel-neural-pulse 3.6s ease-in-out infinite;
+}
+.animate-shield-energy {
+  animation: sentinel-shield-energy 4.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sentinel-float,
+  .animate-neural-orbit,
+  .animate-neural-pulse,
+  .animate-shield-energy {
+    animation: none !important;
   }
 }
 
-.animate-pulse-subtle {
-  animation: pulse-subtle 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+html[data-reduced-motion="true"] .animate-sentinel-float,
+html[data-reduced-motion="true"] .animate-neural-orbit,
+html[data-reduced-motion="true"] .animate-neural-pulse,
+html[data-reduced-motion="true"] .animate-shield-energy {
+  animation: none !important;
 }

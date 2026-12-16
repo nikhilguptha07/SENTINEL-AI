@@ -10,10 +10,10 @@ interface AlertProps {
 }
 
 const ALERT_STYLES = {
-  info: "border-cyan-500/35 bg-cyan-500/10 text-cyan-100",
-  warning: "border-amber-500/35 bg-amber-500/10 text-amber-100",
-  error: "border-rose-500/40 bg-rose-500/10 text-rose-100",
-  success: "border-teal-500/35 bg-teal-500/10 text-teal-100",
+  info: "border-accent/40 bg-accent/10 text-indigo-950 dark:text-indigo-100",
+  warning: "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-100",
+  error: "border-rose-500/45 bg-rose-500/10 text-rose-900 dark:text-rose-100",
+  success: "border-emerald-500/40 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100",
 };
 
 const ALERT_ICONS = {
@@ -28,11 +28,15 @@ export function Alert({ variant = "info", title, children, className }: AlertPro
   return (
     <div
       role="status"
-      className={cn("flex items-start gap-3 rounded-lg border p-3.5 text-xs", ALERT_STYLES[variant], className)}
+      className={cn(
+        "flex items-start gap-3 rounded-lg border p-3.5 text-xs",
+        ALERT_STYLES[variant],
+        className,
+      )}
     >
       <Icon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
       <div className="space-y-1">
-        {title ? <p className="font-semibold text-white">{title}</p> : null}
+        {title ? <p className="font-semibold text-primary">{title}</p> : null}
         <div className="leading-relaxed opacity-90">{children}</div>
       </div>
     </div>

@@ -117,7 +117,7 @@ export function SubmitIncidentPage() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-1.5 sm:col-span-2">
-                <label htmlFor="incident-title" className="text-xs font-medium text-slate-300">
+                <label htmlFor="incident-title" className="text-xs font-medium text-secondary">
                   Incident Title *
                 </label>
                 <Input
@@ -130,7 +130,7 @@ export function SubmitIncidentPage() {
               </div>
 
               <div className="space-y-1.5">
-                <label htmlFor="service-name" className="text-xs font-medium text-slate-300">
+                <label htmlFor="service-name" className="text-xs font-medium text-secondary">
                   Affected Service *
                 </label>
                 <Input
@@ -144,7 +144,7 @@ export function SubmitIncidentPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label htmlFor="env-select" className="text-xs font-medium text-slate-300">
+                  <label htmlFor="env-select" className="text-xs font-medium text-secondary">
                     Environment
                   </label>
                   <Select
@@ -159,7 +159,7 @@ export function SubmitIncidentPage() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label htmlFor="severity-select" className="text-xs font-medium text-slate-300">
+                  <label htmlFor="severity-select" className="text-xs font-medium text-secondary">
                     Reported Severity
                   </label>
                   <Select
@@ -177,7 +177,7 @@ export function SubmitIncidentPage() {
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="incident-description" className="text-xs font-medium text-slate-300">
+              <label htmlFor="incident-description" className="text-xs font-medium text-secondary">
                 Symptom Description *
               </label>
               <Textarea
@@ -191,7 +191,7 @@ export function SubmitIncidentPage() {
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="error-logs" className="text-xs font-medium text-slate-300">
+              <label htmlFor="error-logs" className="text-xs font-medium text-secondary">
                 Sanitized Error Logs *
               </label>
               <Textarea
@@ -207,7 +207,7 @@ export function SubmitIncidentPage() {
 
             <div className="grid gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
-                <label htmlFor="meta-region" className="text-xs font-medium text-slate-300">
+                <label htmlFor="meta-region" className="text-xs font-medium text-secondary">
                   Region
                 </label>
                 <Input
@@ -217,7 +217,7 @@ export function SubmitIncidentPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="meta-release" className="text-xs font-medium text-slate-300">
+                <label htmlFor="meta-release" className="text-xs font-medium text-secondary">
                   Release Version
                 </label>
                 <Input
@@ -227,7 +227,7 @@ export function SubmitIncidentPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="meta-endpoint" className="text-xs font-medium text-slate-300">
+                <label htmlFor="meta-endpoint" className="text-xs font-medium text-secondary">
                   Affected Endpoint
                 </label>
                 <Input
@@ -238,7 +238,7 @@ export function SubmitIncidentPage() {
               </div>
             </div>
 
-            <div className="flex flex-col gap-4 rounded-xl border border-navy-700/80 bg-navy-950/60 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-4 rounded-xl border border-[var(--border-subtle)] bg-canvas/70 p-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-3">
                 <Switch
                   id="auto-analyze-switch"
@@ -247,10 +247,10 @@ export function SubmitIncidentPage() {
                   label="Automatically analyze after submission"
                 />
                 <div>
-                  <p className="text-xs font-semibold text-slate-200">
+                  <p className="text-xs font-semibold text-primary">
                     Run AI Analysis Immediately
                   </p>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-[11px] text-secondary">
                     Invokes `POST /api/v1/incidents/&#123;id&#125;/analyze` after creation
                   </p>
                 </div>
@@ -264,7 +264,7 @@ export function SubmitIncidentPage() {
                     onCheckedChange={setUseMemory}
                     label="Enable Hindsight Memory during analysis"
                   />
-                  <span className="text-xs font-medium text-teal-300">
+                  <span className="text-xs font-medium text-teal-700 dark:text-teal-300">
                     Hindsight Memory: {useMemory ? "ON" : "OFF"}
                   </span>
                 </div>

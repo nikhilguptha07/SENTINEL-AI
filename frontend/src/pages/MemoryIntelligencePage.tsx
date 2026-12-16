@@ -32,32 +32,32 @@ export function MemoryIntelligencePage() {
       </Alert>
 
       <div className="grid gap-4 sm:grid-cols-3">
-        <Card>
+        <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           <CardContent className="pt-5">
-            <p className="text-xs text-slate-400">Active Hindsight Bank ID</p>
-            <p className="mt-2 truncate font-mono text-sm font-semibold text-cyan-300">{bankId}</p>
-            <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-400">
-              <Lock className="h-3 w-3 text-teal-400" aria-hidden="true" />
+            <p className="text-xs text-secondary">Active Hindsight Bank ID</p>
+            <p className="mt-2 truncate font-mono text-sm font-semibold text-accent">{bankId}</p>
+            <p className="mt-1 flex items-center gap-1 text-[11px] text-secondary">
+              <Lock className="h-3 w-3 text-emerald-500" aria-hidden="true" />
               <span>Multi-tenant isolated</span>
             </p>
           </CardContent>
         </Card>
 
-        <Card>
+        <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           <CardContent className="pt-5">
-            <p className="text-xs text-slate-400">Verified Retained Memories</p>
-            <p className="mt-2 text-2xl font-bold text-teal-300">{verifiedMemories.length}</p>
-            <p className="mt-1 text-[11px] text-slate-400">
+            <p className="text-xs text-secondary">Verified Retained Memories</p>
+            <p className="mt-2 font-display text-2xl font-bold text-emerald-400">{verifiedMemories.length}</p>
+            <p className="mt-1 text-[11px] text-secondary">
               Confirmed root causes & successful fixes
             </p>
           </CardContent>
         </Card>
 
-        <Card>
+        <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           <CardContent className="pt-5">
-            <p className="text-xs text-slate-400">Failed Fix Warnings Captured</p>
-            <p className="mt-2 text-2xl font-bold text-rose-300">{failedFixWarnings.length}</p>
-            <p className="mt-1 text-[11px] text-slate-400">
+            <p className="text-xs text-secondary">Failed Fix Warnings Captured</p>
+            <p className="mt-2 font-display text-2xl font-bold text-amber-400">{failedFixWarnings.length}</p>
+            <p className="mt-1 text-[11px] text-secondary">
               Ineffective mitigations flagged to avoid repeating
             </p>
           </CardContent>
@@ -90,37 +90,37 @@ export function MemoryIntelligencePage() {
                 return (
                   <div
                     key={mem.memory_reference_id}
-                    className="rounded-xl border border-teal-500/25 bg-navy-950/70 p-4"
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <Badge variant="teal">{mem.operation.toUpperCase()}</Badge>
-                        <span className="font-mono text-xs text-cyan-300">
+                        <Badge variant="indigo">{mem.operation.toUpperCase()}</Badge>
+                        <span className="font-mono text-xs text-accent">
                           {mem.hindsight_document_id}
                         </span>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-500">
+                      <span className="font-mono text-[11px] text-secondary">
                         {formatTimestamp(mem.created_at)}
                       </span>
                     </div>
 
                     {parentIncident ? (
-                      <p className="mt-2 text-xs font-semibold text-slate-300">
+                      <p className="mt-2 text-xs font-semibold text-primary">
                         {parentIncident.service_name}: {parentIncident.title} (#
                         {shortId(parentIncident.incident_id)})
                       </p>
                     ) : null}
 
                     {mem.confirmed_root_cause ? (
-                      <div className="mt-2 rounded border border-emerald-500/25 bg-emerald-500/10 p-2.5 text-xs text-emerald-100">
+                      <div className="mt-2 rounded border border-emerald-500/25 bg-emerald-500/10 p-2.5 text-xs text-emerald-800 dark:text-emerald-100">
                         <span className="font-semibold">Confirmed Root Cause:</span>{" "}
                         {mem.confirmed_root_cause}
                       </div>
                     ) : null}
 
-                    <div className="mt-2 flex items-start gap-2 text-xs text-slate-200">
+                    <div className="mt-2 flex items-start gap-2 text-xs text-primary">
                       <CheckCircle2
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-400"
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500"
                         aria-hidden="true"
                       />
                       <span>
@@ -171,10 +171,10 @@ export function MemoryIntelligencePage() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <Badge variant="rose">FAILED FIX — AVOID</Badge>
-                    <span className="font-mono text-[11px] text-rose-200">{item.service}</span>
+                    <span className="font-mono text-[11px] text-rose-700 dark:text-rose-200">{item.service}</span>
                   </div>
-                  <p className="mt-2 text-xs leading-relaxed text-rose-100">{item.fix}</p>
-                  <p className="mt-2 font-mono text-[10px] text-rose-300/70">
+                  <p className="mt-2 text-xs leading-relaxed text-rose-800 dark:text-rose-100">{item.fix}</p>
+                  <p className="mt-2 font-mono text-[10px] text-rose-700/80 dark:text-rose-300/70">
                     Source {item.memoryId} · {formatTimestamp(item.createdAt)}
                   </p>
                 </div>

@@ -1,170 +1,340 @@
-import { useState, type FormEvent } from "react";
-import { KeyRound, ShieldCheck, UserPlus } from "lucide-react";
-import { Alert } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { useEffect, useState, type FormEvent } from "react";
+import { ArrowLeft, CheckCircle2, Lock, Shield, ShieldAlert, Sparkles } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { SecureGatewayCanvas, type GatewayAuthState } from "@/animations/gateway/SecureGatewayCanvas";
+import { AdaptiveCanvas } from "@/components/shared/AdaptiveCanvas";
+import { BrandMarkStatic } from "@/components/shared/BrandMarkStatic";
+import { StatusIndicator } from "@/components/shared/StatusIndicator";
+import { ThemeToggle } from "@/components/shared/ThemeToggle";
+import { Alert, Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input } from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
-import { isSupabaseConfigured } from "@/lib/supabase";
+import { getPublicConfigSummary, isMockFallbackAllowed } from "@/lib/supabase";
+import { soundEngine } from "@/services/soundEngine";
 
+const STATE_LABELS: Record<GatewayAuthState, { label: string; tone: "online" | "warning" | "critical" | "offline" }> = {
+  idle: { label: "Vault doors locked", tone: "offline" },
+  focus: { label: "Credentials focused", tone: "offline" },
+  submitting: { label: "Submitting session request", tone: "warning" },
+  verifying: { label: "Verifying Supabase identity", tone: "warning" },
+  two_factor_unavailable: { label: "2FA backend verification pending", tone: "warning" },
+  success: { label: "Vault unlocked · Authenticated", tone: "online" },
+  failed: { label: "Authentication denied", tone: "critical" },
+  expired: { label: "Session expired", tone: "critical" },
+};
+
+function GatewayFallback2D({ authState }: { authState: GatewayAuthState }) {
+  const unlocked = authState === "success";
+  const failed = authState === "failed" || authState === "expired";
+  return (
+    <div className="flex h-full w-full flex-col items-center justify-center gap-4 p-6 text-center">
+      <div
+        className={`flex h-20 w-20 items-center justify-center rounded-2xl border ${
+          unlocked
+            ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-400"
+            : failed
+              ? "border-rose-500/45 bg-rose-500/10 text-rose-400"
+              : "border-[#30333A] bg-[#202228] text-[#818CF8]"
+        }`}
+      >
+        {unlocked ? <Shield className="h-9 w-9" /> : failed ? <ShieldAlert className="h-9 w-9" /> : <Lock className="h-9 w-9" />}
+      </div>
+      <div className="space-y-1">
+        <p className="font-mono text-xs uppercase tracking-wider text-[#B8BEC9]">
+          {STATE_LABELS[authState].label}
+        </p>
+        <p className="text-xs text-secondary">
+          Real-time vault doors animate during credential verification.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Standalone Vault Portal (`/auth`) rendered cleanly outside the Operations Console `<AppShell>`.
+ * Never exposes navigation sidebars or internal telemetry to unauthenticated visitors.
+ */
 export function AuthPage() {
-  const { user, authLoading, authError, signInWithEmail, signUpWithEmail, continueInDemoMode } =
+  const navigate = useNavigate();
+  const { user, signInWithEmail, signUpWithEmail, continueInDemoMode, signOut, authError } =
     useSentinelStore();
 
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [fullName, setFullName] = useState("");
+  const [fullName, setFullName] = useState("Elena Vance");
+  const [role, setRole] = useState<"Security Analyst" | "Admin">("Security Analyst");
+  const [authState, setAuthState] = useState<GatewayAuthState>(user ? "success" : "idle");
+  const [localError, setLocalError] = useState<string | null>(null);
 
-  const supabaseReady = isSupabaseConfigured();
+  const publicConfig = getPublicConfigSummary();
+  const mockAllowed = isMockFallbackAllowed();
+
+  useEffect(() => {
+    if (user && authState === "idle") {
+      setAuthState("success");
+    } else if (!user && authState === "success") {
+      setAuthState("idle");
+    }
+  }, [authState, user]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (mode === "signin") {
-      await signInWithEmail(email.trim(), password);
+    setLocalError(null);
+    if (!email.trim() || !password) {
+      setLocalError("Email and password are required.");
+      setAuthState("failed");
+      soundEngine.play("authFailure");
+      return;
+    }
+
+    setAuthState("submitting");
+    const timer = window.setTimeout(() => setAuthState("verifying"), 140);
+    const ok =
+      mode === "signin"
+        ? await signInWithEmail(email.trim(), password)
+        : await signUpWithEmail(email.trim(), password, fullName.trim() || "Operator");
+    window.clearTimeout(timer);
+
+    if (ok) {
+      setAuthState("success");
+      soundEngine.play("authSuccess");
+      window.setTimeout(() => navigate("/dashboard"), 950);
     } else {
-      await signUpWithEmail(email.trim(), password, fullName.trim());
+      setAuthState("failed");
+      soundEngine.play("authFailure");
     }
   };
 
+  const handleDemoAccess = () => {
+    setLocalError(null);
+    setAuthState("verifying");
+    const demoEmail =
+      role === "Admin"
+        ? "admin.ops@sentinel-ai.local"
+        : "analyst.ops@sentinel-ai.local";
+    continueInDemoMode(demoEmail);
+    window.setTimeout(() => {
+      setAuthState("success");
+      soundEngine.play("authSuccess");
+      window.setTimeout(() => navigate("/dashboard"), 750);
+    }, 320);
+  };
+
   return (
-    <div className="mx-auto max-w-lg space-y-5 py-4">
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <ShieldCheck className="h-5 w-5 text-cyan-400" aria-hidden="true" />
-              <CardTitle className="text-base">SENTINEL AI Authentication</CardTitle>
-            </div>
-            <Badge variant={supabaseReady ? "teal" : "amber"}>
-              {supabaseReady ? "Supabase Connected" : "Local Demo Auth"}
-            </Badge>
-          </div>
-          <CardDescription>
-            Uses Supabase public Anon Key only (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`). No
-            privileged service keys exist in browser code.
-          </CardDescription>
-        </CardHeader>
-
-        <CardContent className="space-y-4">
-          {user ? (
-            <Alert variant="success" title="Active Session">
-              Signed in as <strong>{user.email}</strong> ({user.authSource}) · Organization{" "}
-              <span className="font-mono">{user.organizationId}</span>.
-            </Alert>
-          ) : null}
-
-          {!supabaseReady ? (
-            <Alert variant="info" title="Supabase Env Placeholders Detected">
-              Populate <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code> in{" "}
-              <code>frontend/.env</code> for live Supabase Auth, or enter Local Demo Mode below.
-            </Alert>
-          ) : null}
-
-          {authError ? (
-            <Alert variant="error" title="Authentication Notice">
-              {authError}
-            </Alert>
-          ) : null}
-
-          <div className="flex gap-2 rounded-lg border border-navy-700 bg-navy-950 p-1">
-            <button
-              type="button"
-              onClick={() => setMode("signin")}
-              className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                mode === "signin"
-                  ? "bg-navy-800 text-cyan-300"
-                  : "text-slate-400 hover:text-white"
-              }`}
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-primary">
+      {/* Standalone Top Header — no console sidebar */}
+      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)]">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
+          <Link to="/" className="flex items-center gap-3 focus-visible:outline-none">
+            <BrandMarkStatic size="sm" showWordmark />
+          </Link>
+          <div className="flex items-center gap-2.5">
+            <ThemeToggle />
+            <Link
+              to="/"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-secondary hover:text-primary"
             >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("signup")}
-              className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                mode === "signup"
-                  ? "bg-navy-800 text-cyan-300"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Create Account
-            </button>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Overview</span>
+            </Link>
           </div>
+        </div>
+      </header>
 
-          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
-            {mode === "signup" ? (
-              <div className="space-y-1.5">
-                <label htmlFor="auth-fullname" className="text-xs font-medium text-slate-300">
-                  Full Name
-                </label>
-                <Input
-                  id="auth-fullname"
-                  placeholder="Nikhil Guptha"
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  required
-                />
-              </div>
-            ) : null}
-
-            <div className="space-y-1.5">
-              <label htmlFor="auth-email" className="text-xs font-medium text-slate-300">
-                Work Email
-              </label>
-              <Input
-                id="auth-email"
-                type="email"
-                placeholder="sre@company.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="auth-password" className="text-xs font-medium text-slate-300">
-                Password
-              </label>
-              <Input
-                id="auth-password"
-                type="password"
-                placeholder="••••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-              />
-            </div>
-
-            <Button type="submit" className="w-full" disabled={authLoading || !supabaseReady}>
-              {mode === "signin" ? (
-                <KeyRound className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <UserPlus className="h-4 w-4" aria-hidden="true" />
-              )}
-              <span>
-                {authLoading
-                  ? "Authenticating..."
-                  : mode === "signin"
-                    ? "Sign In with Supabase"
-                    : "Sign Up with Supabase"}
+      <main className="mx-auto grid max-w-6xl items-center gap-8 px-4 py-10 sm:px-6 lg:grid-cols-12 lg:py-16">
+        {/* Left: Mechanical Chevron Vault Doors (Blender secure_gateway.glb) */}
+        <div className="lg:col-span-6">
+          <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[#0E1014]">
+            <div className="flex items-center justify-between border-b border-[#252830] px-4 py-3">
+              <span className="font-mono text-xs text-[#B8BEC9]">
+                SENTINEL Secure Gateway
               </span>
-            </Button>
-          </form>
+              <StatusIndicator
+                tone={STATE_LABELS[authState].tone}
+                label={STATE_LABELS[authState].label}
+              />
+            </div>
 
-          <div className="border-t border-navy-700/70 pt-4">
-            <Button
-              type="button"
-              variant="teal"
-              className="w-full"
-              onClick={() => continueInDemoMode(email || "nikhil@sentinel-ops.local")}
-            >
-              Continue in Local Demo Mode
-            </Button>
+            <div className="h-[340px] w-full sm:h-[420px]">
+              <AdaptiveCanvas
+                fallback={<GatewayFallback2D authState={authState} />}
+                cameraPosition={[0, 0.05, 5.45]}
+                fov={40}
+                ariaLabel="Interactive 3D SENTINEL Vault Gateway Doors"
+                loadingLabel="Loading Titanium Bulkhead Doors..."
+              >
+                <SecureGatewayCanvas authState={authState} />
+              </AdaptiveCanvas>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-[#252830] px-4 py-2.5 font-mono text-[11px] text-[#858B97]">
+              <span>Supabase Public Auth</span>
+              <span>
+                {publicConfig.supabaseConfigured
+                  ? "Connected"
+                  : "Local Development Mode"}
+              </span>
+            </div>
           </div>
-        </CardContent>
-      </Card>
+        </div>
+
+        {/* Right: Clean Matte Auth Surface */}
+        <div className="lg:col-span-6">
+          <Card className="mx-auto max-w-md border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <CardHeader className="space-y-2 pb-4">
+              <div className="flex items-center justify-between">
+                <CardTitle className="font-display text-2xl font-semibold text-primary">
+                  {mode === "signin" ? "Sign in to SENTINEL" : "Create operator account"}
+                </CardTitle>
+                <Badge variant={user ? "emerald" : "neutral"}>
+                  {user ? "Active Session" : "Locked"}
+                </Badge>
+              </div>
+              <CardDescription className="text-sm text-secondary">
+                Operator Identity Verification — access incident investigation, Hindsight memory
+                comparisons, and response approvals.
+              </CardDescription>
+            </CardHeader>
+
+            <CardContent className="space-y-5">
+              {user ? (
+                <div className="space-y-4 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs">
+                  <div className="flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>Signed in as {user.email}</span>
+                  </div>
+                  <p className="font-mono text-[11px] text-secondary">
+                    Organization: {user.organizationName} · Mode: {user.authSource}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" onClick={() => navigate("/dashboard")}>
+                      Open console
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => void signOut()}>
+                      Sign out
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-1">
+                <button
+                  type="button"
+                  onClick={() => setMode("signin")}
+                  className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
+                    mode === "signin"
+                      ? "bg-[var(--bg-surface)] text-primary shadow-sm"
+                      : "text-secondary hover:text-primary"
+                  }`}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode("signup")}
+                  className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
+                    mode === "signup"
+                      ? "bg-[var(--bg-surface)] text-primary shadow-sm"
+                      : "text-secondary hover:text-primary"
+                  }`}
+                >
+                  Create Account
+                </button>
+              </div>
+
+              {localError || authError ? (
+                <Alert variant="error" title="Authentication Failed">
+                  {localError ?? authError}
+                </Alert>
+              ) : null}
+
+              <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-email" className="text-xs font-medium text-secondary">
+                    Work email
+                  </label>
+                  <Input
+                    id="auth-email"
+                    type="email"
+                    autoComplete="email"
+                    placeholder="sre@organization.io"
+                    value={email}
+                    onFocus={() => setAuthState("focus")}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-password" className="text-xs font-medium text-secondary">
+                    Password
+                  </label>
+                  <Input
+                    id="auth-password"
+                    type="password"
+                    autoComplete={mode === "signin" ? "current-password" : "new-password"}
+                    placeholder="Enter your password"
+                    value={password}
+                    onFocus={() => setAuthState("focus")}
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                </div>
+
+                {mode === "signup" ? (
+                  <div className="space-y-1.5">
+                    <label htmlFor="auth-fullname" className="text-xs font-medium text-secondary">
+                      Full name
+                    </label>
+                    <Input
+                      id="auth-fullname"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="Elena Vance"
+                    />
+                  </div>
+                ) : null}
+
+                <Button type="submit" className="w-full" size="lg">
+                  {mode === "signin" ? "Authenticate" : "Create Operator Account"}
+                </Button>
+              </form>
+
+              {mockAllowed ? (
+                <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-secondary">Local Demo Access (Explicit Mock)</span>
+                    <div className="flex gap-1">
+                      {(["Security Analyst", "Admin"] as const).map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => setRole(r)}
+                          className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                            role === r
+                              ? "bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]"
+                              : "text-muted hover:text-primary"
+                          }`}
+                        >
+                          {r === "Security Analyst" ? "Analyst" : "Admin"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-full"
+                    onClick={handleDemoAccess}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                    <span>Continue in Local Demo Mode ({role})</span>
+                  </Button>
+                </div>
+              ) : null}
+            </CardContent>
+          </Card>
+        </div>
+      </main>
     </div>
   );
 }

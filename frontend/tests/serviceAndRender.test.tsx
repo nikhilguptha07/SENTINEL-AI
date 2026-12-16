@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import App from "../src/App";
-import { SentinelApiError } from "../src/services/apiClient";
+import { HttpSentinelApiClient, SentinelApiError } from "../src/services/apiClient";
+import { INCIDENT_B_ID } from "../src/services/mockApiAdapter";
 import { SentinelService } from "../src/services/sentinelService";
 
 const SRC_FILES = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
@@ -24,18 +25,38 @@ describe("SentinelService fallback and frontend render checks", () => {
   });
 
   it("propagates SentinelApiError in strict live mode", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new Error("ECONNREFUSED"));
-    const service = new SentinelService("http://localhost:9999", () => null, "live");
-
+    const service = new SentinelService("http://127.0.0.1:59999", () => null, "live");
     await expect(service.getHealth()).rejects.toBeInstanceOf(SentinelApiError);
-    fetchSpy.mockRestore();
   });
 
-  it("renders the SENTINEL AI application shell without runtime errors", () => {
-    const html = renderToStaticMarkup(<App />);
-    expect(html).toContain("SENTINEL AI");
-    expect(html).toContain("Incident Severity Distribution");
-    expect(html).toContain("Memory ON / OFF");
+  it("falls back on HTTP 405 only when dev auto fallback is enabled", async () => {
+    const spy = vi
+      .spyOn(HttpSentinelApiClient.prototype, "compareDemo")
+      .mockRejectedValue(new SentinelApiError("Method Not Allowed", 405, "HTTP_405"));
+
+    const autoService = new SentinelService("http://localhost:8000", () => null, "auto", true);
+    const fallbackResult = await autoService.compareDemo({
+      incident_id: INCIDENT_B_ID,
+      include_reflect: true,
+    });
+    expect(fallbackResult.origin).toBe("mock_adapter");
+
+    const prodService = new SentinelService("http://localhost:8000", () => null, "auto", false);
+    await expect(
+      prodService.compareDemo({
+        incident_id: INCIDENT_B_ID,
+        include_reflect: true,
+      }),
+    ).rejects.toBeInstanceOf(SentinelApiError);
+
+    spy.mockRestore();
+  });
+
+  it("renders the SENTINEL AI Landing Page cleanly at /", () => {
+    const html = renderToStaticMarkup(<App initialPath="/" />);
+    expect(html).toContain("SENTINEL");
+    expect(html).toContain("From Incident to Intelligence");
+    expect(html).toContain("Launch console");
   });
 
   it("never references privileged backend secret variable names in frontend/src", () => {

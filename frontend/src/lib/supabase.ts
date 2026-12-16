@@ -13,6 +13,17 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
+/**
+ * Allow local mock fallback / demo auth ONLY in non-production builds unless explicitly disabled.
+ * Production builds (`import.meta.env.PROD`) strictly disable mock fallbacks so failures surface safely.
+ */
+export function isMockFallbackAllowed(): boolean {
+  if (import.meta.env.PROD) {
+    return false;
+  }
+  return import.meta.env.VITE_ENABLE_MOCK_FALLBACK !== "false";
+}
+
 let cachedClient: SupabaseClient | null = null;
 
 /** Return a lazy-initialized Supabase browser client using public anon configuration only. */
