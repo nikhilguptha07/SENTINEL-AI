@@ -42,7 +42,7 @@ python scripts/verify_supabase.py --require-live
 
 1. Sign in to **Hindsight Cloud Console**: https://ui.hindsight.vectorize.io/
 2. Generate an API key (`hsk_...`) and set:
-   - `HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io`
+   - `HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io` *(note: live verification scripts also accept `HINDSIGHT_API_URL` as an alias)*
    - `HINDSIGHT_API_KEY=<your_hindsight_api_key>` *(server-side only)*
    - `HINDSIGHT_BANK_ID=sentinel-default-org` *(fallback only; active tenant banks always use `sentinel-org-<organization_id>`)*
 3. Optional: Retain the verified synthetic demo resolutions into Hindsight Cloud for the demo org (`sentinel-org-550e8400-e29b-41d4-a716-446655440000`):
@@ -116,4 +116,8 @@ Import `nikhilguptha07/SENTINEL-AI` in Vercel (Hobby/Free tier unless approved o
 ## 6. CI/CD & Opt-In Live Testing
 
 - **Standard CI (`.github/workflows/ci.yml`):** Automatically runs `secret-scan`, `backend-tests`, `memory-tests`, `integration-checks`, and `frontend-build` on pushes and PRs to `main` / `develop`.
-- **Opt-In Live Checks (`.github/workflows/live-integration.yml`):** Manually triggered via GitHub Actions `workflow_dispatch` with `confirm_authorized_test_credentials=true` against configured `integration-test` environment secrets.
+- **Opt-In Live Checks (`.github/workflows/live-integration.yml`):** Manually triggered via GitHub Actions `workflow_dispatch` with `confirm_authorized_test_credentials=true` against configured `integration-test` environment secrets, or run locally once `.env` is configured:
+  ```bash
+  python scripts/verify_supabase.py --require-live
+  pytest -m live -v
+  ```
