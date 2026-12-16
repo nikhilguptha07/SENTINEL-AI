@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from memory.client import HindsightMemoryClient, build_org_bank_id, sanitize_provider_error
+from memory.client import (
+    HindsightMemoryClient,
+    build_org_bank_id,
+    ensure_sync_event_loop,
+    sanitize_provider_error,
+)
 from memory.redaction import redact_sensitive_text, sanitize_untrusted_text
 from memory.schemas import MemoryOperationStatus, ReflectQuery, ReflectResult
+
+logger = logging.getLogger("sentinel.memory")
 
 _DEFAULT_REFLECT_CONTEXT = (
     "You are analyzing historical production incidents for an SRE team. "
@@ -85,30 +93,37 @@ def reflect_incident_patterns(
             insight_text=None,
         )
 
+    owns_client = client is None
     memory_client = client or HindsightMemoryClient()
-    if not memory_client.is_configured:
-        return ReflectResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            insight_text=None,
-            warnings=["Hindsight reflect skipped: HINDSIGHT_API_KEY is not configured."],
-        )
-
-    kwargs = _build_reflect_kwargs(
-        query, bank_id=bank_id, budget=budget, context=context, tags=tags
-    )
     try:
-        sdk = memory_client.get_sdk_client()
-        response = sdk.reflect(**kwargs)
-        return _map_reflect_response(response, bank_id=bank_id)
-    except Exception as exc:
-        err = sanitize_provider_error(exc, memory_client.api_key)
-        return ReflectResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            insight_text=None,
-            warnings=[f"Hindsight reflect failed gracefully: {err}"],
+        if not memory_client.is_configured:
+            return ReflectResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                insight_text=None,
+                warnings=["Hindsight reflect skipped: HINDSIGHT_API_KEY is not configured."],
+            )
+
+        kwargs = _build_reflect_kwargs(
+            query, bank_id=bank_id, budget=budget, context=context, tags=tags
         )
+        try:
+            ensure_sync_event_loop()
+            sdk = memory_client.get_sdk_client()
+            response = sdk.reflect(**kwargs)
+            return _map_reflect_response(response, bank_id=bank_id)
+        except Exception as exc:
+            err = sanitize_provider_error(exc, memory_client.api_key)
+            logger.warning("Hindsight reflect failed (bank_id=%s): %s", bank_id, err)
+            return ReflectResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                insight_text=None,
+                warnings=[f"Hindsight reflect failed gracefully: {err}"],
+            )
+    finally:
+        if owns_client:
+            memory_client.close()
 
 
 async def areflect_incident_patterns(
@@ -128,27 +143,33 @@ async def areflect_incident_patterns(
             insight_text=None,
         )
 
+    owns_client = client is None
     memory_client = client or HindsightMemoryClient()
-    if not memory_client.is_configured:
-        return ReflectResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            insight_text=None,
-            warnings=["Hindsight reflect skipped: HINDSIGHT_API_KEY is not configured."],
-        )
-
-    kwargs = _build_reflect_kwargs(
-        query, bank_id=bank_id, budget=budget, context=context, tags=tags
-    )
     try:
-        sdk = memory_client.get_sdk_client()
-        response = await sdk.areflect(**kwargs)
-        return _map_reflect_response(response, bank_id=bank_id)
-    except Exception as exc:
-        err = sanitize_provider_error(exc, memory_client.api_key)
-        return ReflectResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            insight_text=None,
-            warnings=[f"Hindsight reflect failed gracefully: {err}"],
+        if not memory_client.is_configured:
+            return ReflectResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                insight_text=None,
+                warnings=["Hindsight reflect skipped: HINDSIGHT_API_KEY is not configured."],
+            )
+
+        kwargs = _build_reflect_kwargs(
+            query, bank_id=bank_id, budget=budget, context=context, tags=tags
         )
+        try:
+            sdk = memory_client.get_sdk_client()
+            response = await sdk.areflect(**kwargs)
+            return _map_reflect_response(response, bank_id=bank_id)
+        except Exception as exc:
+            err = sanitize_provider_error(exc, memory_client.api_key)
+            logger.warning("Hindsight async reflect failed (bank_id=%s): %s", bank_id, err)
+            return ReflectResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                insight_text=None,
+                warnings=[f"Hindsight reflect failed gracefully: {err}"],
+            )
+    finally:
+        if owns_client:
+            await memory_client.aclose()

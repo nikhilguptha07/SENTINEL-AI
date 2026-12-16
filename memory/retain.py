@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from memory.client import HindsightMemoryClient, build_org_bank_id, sanitize_provider_error
+from memory.client import (
+    HindsightMemoryClient,
+    build_org_bank_id,
+    ensure_sync_event_loop,
+    sanitize_provider_error,
+)
 from memory.redaction import redact_metadata, redact_sensitive_text
 from memory.schemas import MemoryOperationStatus, RetainRequest, RetainResult
+
+logger = logging.getLogger("sentinel.memory")
 
 _DOC_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -37,14 +45,16 @@ class IncidentMemoryRecord(BaseModel):
 
 def format_incident_narrative(record: IncidentMemoryRecord) -> str:
     """Format a structured, redacted incident narrative distinguishing verified facts from hypotheses."""
-    occurred_str = record.occurred_at.astimezone(timezone.utc).isoformat()
+    occurred_str = record.occurred_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     parts = [
         f"Incident ID: {record.incident_id}",
         f"Affected service: {record.service_name} ({record.environment})",
         f"Occurred at: {occurred_str}",
     ]
     if record.resolved_at is not None:
-        parts.append(f"Resolved at: {record.resolved_at.astimezone(timezone.utc).isoformat()}")
+        parts.append(
+            f"Resolved at: {record.resolved_at.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        )
 
     verification_label = "VERIFIED" if record.verified else "UNVERIFIED"
     parts.append(f"Verification status: {verification_label} (outcome: {record.outcome})")
@@ -84,6 +94,12 @@ def format_incident_narrative(record: IncidentMemoryRecord) -> str:
     return "\n".join(parts)
 
 
+def _format_utc_timestamp(ts: datetime) -> str:
+    """Format a datetime as an ISO-8601 UTC string accepted by all Hindsight API versions."""
+    aware = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+    return aware.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _normalize_tags(request: RetainRequest) -> list[str]:
     """Build deterministic, deduplicated tags enforcing verified epistemic status."""
     raw_tags = [
@@ -115,7 +131,7 @@ def _build_retain_kwargs(
     request: RetainRequest,
     bank_id: str,
     document_id: str | None = None,
-    update_mode: str = "replace",
+    update_mode: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Prepare redacted SDK keyword arguments and deterministic document ID."""
     redacted_content = redact_sensitive_text(request.content)
@@ -123,6 +139,7 @@ def _build_retain_kwargs(
 
     context_slug = _DOC_SLUG_RE.sub("-", request.context.strip()).strip("-") or "incident"
     resolved_doc_id = document_id or f"sentinel-inc-{request.incident_id}-{context_slug}"
+    iso_timestamp = _format_utc_timestamp(request.timestamp)
 
     base_meta: dict[str, Any] = {
         "incident_id": request.incident_id,
@@ -131,20 +148,22 @@ def _build_retain_kwargs(
         "environment": request.environment,
         "verified": "true" if request.verified else "false",
         "epistemic_status": "verified_fact" if request.verified else "unverified_hypothesis",
-        "recorded_at": request.timestamp.astimezone(timezone.utc).isoformat(),
+        "recorded_at": iso_timestamp,
     }
     merged_meta = {**redact_metadata(request.metadata), **redact_metadata(base_meta)}
 
     kwargs: dict[str, Any] = {
         "bank_id": bank_id,
         "content": redacted_content,
-        "timestamp": request.timestamp,
+        "timestamp": iso_timestamp,
         "context": redacted_context,
         "document_id": resolved_doc_id,
         "metadata": merged_meta,
         "tags": _normalize_tags(request),
-        "update_mode": update_mode,
     }
+    # 'replace' is already the server default; only pass update_mode when explicitly overridden.
+    if update_mode and update_mode != "replace":
+        kwargs["update_mode"] = update_mode
     return kwargs, resolved_doc_id
 
 
@@ -158,6 +177,11 @@ def _map_retain_response(
     operation_id = getattr(response, "operation_id", None)
     doc_ref = str(operation_id) if operation_id else resolved_doc_id
     if not success:
+        logger.warning(
+            "Hindsight retain returned success=False (bank_id=%s, document_id=%s)",
+            bank_id,
+            doc_ref,
+        )
         return RetainResult(
             status=MemoryOperationStatus.FAILED,
             bank_id=bank_id,
@@ -180,28 +204,40 @@ def retain_incident_memory(
 ) -> RetainResult:
     """Redact secrets/PII and retain an incident record into the organization's Hindsight bank."""
     bank_id = build_org_bank_id(request.organization_id)
+    owns_client = client is None
     memory_client = client or HindsightMemoryClient()
-    if not memory_client.is_configured:
-        return RetainResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            warnings=["Hindsight retain skipped: HINDSIGHT_API_KEY is not configured."],
-        )
-
-    kwargs, resolved_doc_id = _build_retain_kwargs(
-        request, bank_id=bank_id, document_id=document_id, update_mode=update_mode
-    )
     try:
-        sdk = memory_client.get_sdk_client()
-        response = sdk.retain(**kwargs)
-        return _map_retain_response(response, bank_id=bank_id, resolved_doc_id=resolved_doc_id)
-    except Exception as exc:
-        err = sanitize_provider_error(exc, memory_client.api_key)
-        return RetainResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            warnings=[f"Hindsight retain failed gracefully: {err}"],
+        if not memory_client.is_configured:
+            return RetainResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                warnings=["Hindsight retain skipped: HINDSIGHT_API_KEY is not configured."],
+            )
+
+        kwargs, resolved_doc_id = _build_retain_kwargs(
+            request, bank_id=bank_id, document_id=document_id, update_mode=update_mode
         )
+        try:
+            ensure_sync_event_loop()
+            sdk = memory_client.get_sdk_client()
+            response = sdk.retain(**kwargs)
+            return _map_retain_response(response, bank_id=bank_id, resolved_doc_id=resolved_doc_id)
+        except Exception as exc:
+            err = sanitize_provider_error(exc, memory_client.api_key)
+            logger.warning(
+                "Hindsight retain failed (bank_id=%s, incident_id=%s): %s",
+                bank_id,
+                request.incident_id,
+                err,
+            )
+            return RetainResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                warnings=[f"Hindsight retain failed gracefully: {err}"],
+            )
+    finally:
+        if owns_client:
+            memory_client.close()
 
 
 async def aretain_incident_memory(
@@ -213,28 +249,39 @@ async def aretain_incident_memory(
 ) -> RetainResult:
     """Async counterpart of ``retain_incident_memory`` for FastAPI routes and async workers."""
     bank_id = build_org_bank_id(request.organization_id)
+    owns_client = client is None
     memory_client = client or HindsightMemoryClient()
-    if not memory_client.is_configured:
-        return RetainResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            warnings=["Hindsight retain skipped: HINDSIGHT_API_KEY is not configured."],
-        )
-
-    kwargs, resolved_doc_id = _build_retain_kwargs(
-        request, bank_id=bank_id, document_id=document_id, update_mode=update_mode
-    )
     try:
-        sdk = memory_client.get_sdk_client()
-        response = await sdk.aretain(**kwargs)
-        return _map_retain_response(response, bank_id=bank_id, resolved_doc_id=resolved_doc_id)
-    except Exception as exc:
-        err = sanitize_provider_error(exc, memory_client.api_key)
-        return RetainResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            warnings=[f"Hindsight retain failed gracefully: {err}"],
+        if not memory_client.is_configured:
+            return RetainResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                warnings=["Hindsight retain skipped: HINDSIGHT_API_KEY is not configured."],
+            )
+
+        kwargs, resolved_doc_id = _build_retain_kwargs(
+            request, bank_id=bank_id, document_id=document_id, update_mode=update_mode
         )
+        try:
+            sdk = memory_client.get_sdk_client()
+            response = await sdk.aretain(**kwargs)
+            return _map_retain_response(response, bank_id=bank_id, resolved_doc_id=resolved_doc_id)
+        except Exception as exc:
+            err = sanitize_provider_error(exc, memory_client.api_key)
+            logger.warning(
+                "Hindsight async retain failed (bank_id=%s, incident_id=%s): %s",
+                bank_id,
+                request.incident_id,
+                err,
+            )
+            return RetainResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                warnings=[f"Hindsight retain failed gracefully: {err}"],
+            )
+    finally:
+        if owns_client:
+            await memory_client.aclose()
 
 
 def _incident_record_to_request(record: IncidentMemoryRecord) -> RetainRequest:

@@ -445,3 +445,198 @@ async def test_async_wrappers_retain_recall_reflect_feedback() -> None:
     )
     assert ref.status == MemoryOperationStatus.SUCCESS
     assert "Async reflection" in (ref.insight_text or "")
+
+
+def test_retain_kwargs_serialize_cleanly_with_official_sdk_models() -> None:
+    from hindsight_client_api.models.content import Content
+    from hindsight_client_api.models.memory_item import MemoryItem
+    from hindsight_client_api.models.retain_request import RetainRequest as SdkRetainRequest
+    from hindsight_client_api.models.timestamp import Timestamp
+    from memory.retain import _build_retain_kwargs
+
+    req = RetainRequest(
+        organization_id="org-1",
+        incident_id="inc-ser-1",
+        service_name="payment-service",
+        content="Verified resolution narrative",
+        verified=True,
+        timestamp=datetime(2026, 12, 10, 11, 15, tzinfo=timezone.utc),
+    )
+    kwargs, _ = _build_retain_kwargs(req, bank_id="sentinel-org-org-1", update_mode="replace")
+    assert kwargs["timestamp"] == "2026-12-10T11:15:00Z"
+    assert "update_mode" not in kwargs
+
+    item = MemoryItem(
+        content=Content(actual_instance=kwargs["content"]),
+        timestamp=Timestamp(actual_instance=kwargs["timestamp"]),
+        context=kwargs["context"],
+        metadata=kwargs["metadata"],
+        document_id=kwargs["document_id"],
+        tags=kwargs["tags"],
+    )
+    sdk_req = SdkRetainRequest(items=[item], var_async=False)
+    serialized = sdk_req.to_json()
+    assert "2026-12-10T11:15:00Z" in serialized
+
+
+def test_temporary_clients_are_closed_when_client_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed_count = 0
+
+    class TrackingClient(HindsightMemoryClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="hsk_" + "dummy_test_key_1234567890")
+            sdk = MagicMock()
+            sdk.get_version.return_value = SimpleNamespace(api_version="1.3.2")
+            sdk.retain.return_value = SimpleNamespace(success=True, operation_id=None)
+            sdk.recall.return_value = SimpleNamespace(results=[])
+            sdk.reflect.return_value = SimpleNamespace(text="ok")
+            self._client = sdk
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+            super().close()
+
+    import memory.health as health_mod
+    import memory.recall as recall_mod
+    import memory.reflect as reflect_mod
+    import memory.retain as retain_mod
+
+    monkeypatch.setattr(health_mod, "HindsightMemoryClient", TrackingClient)
+    monkeypatch.setattr(retain_mod, "HindsightMemoryClient", TrackingClient)
+    monkeypatch.setattr(recall_mod, "HindsightMemoryClient", TrackingClient)
+    monkeypatch.setattr(reflect_mod, "HindsightMemoryClient", TrackingClient)
+
+    from memory import check_memory_health
+
+    check_memory_health()
+    retain_incident_memory(
+        RetainRequest(
+            organization_id="org-1",
+            incident_id="inc-close",
+            service_name="payment-service",
+            content="Closed cleanly",
+        )
+    )
+    recall_similar_incidents(RecallQuery(organization_id="org-1", query="503", memory_enabled=True))
+    reflect_incident_patterns(ReflectQuery(organization_id="org-1", query="503", memory_enabled=True))
+    assert closed_count == 4
+
+
+def test_real_sdk_sync_lifecycle_against_local_server_no_unclosed_warnings() -> None:
+    import threading
+    import warnings
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from memory import check_memory_health
+
+    retained_bodies: list[dict] = []
+
+    class LocalHindsightHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "api_version": "1.3.0",
+                        "features": {
+                            "observations": True,
+                            "mcp": True,
+                            "worker": False,
+                            "bank_config_api": True,
+                            "bank_llm_health": False,
+                            "file_upload_api": True,
+                            "document_export_api": True,
+                            "document_import_api": True,
+                            "audit_log": False,
+                            "llm_trace": False,
+                            "store_document_text": True,
+                        },
+                    }
+                ).encode("utf-8")
+            )
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if self.path.endswith("/memories"):
+                retained_bodies.append(payload)
+                resp = {"success": True, "bank_id": "sentinel-org-local-test", "items_count": 1, "async": False}
+            elif self.path.endswith("/memories/recall"):
+                resp = {
+                    "results": [
+                        {
+                            "id": "mem-local-1",
+                            "text": "[VERIFIED ROOT CAUSE] Pool exhaustion",
+                            "metadata": {"incident_id": "inc-a", "service_name": "payment-service", "verified": "true"},
+                            "tags": ["service:payment-service", "verified:true"],
+                            "scores": {"final": 0.92},
+                        }
+                    ]
+                }
+            elif self.path.endswith("/reflect"):
+                resp = {"text": "Local reflect insight: check connection pool leaks."}
+            else:
+                resp = {}
+            self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+    server = HTTPServer(("127.0.0.1", 0), LocalHindsightHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with HindsightMemoryClient(
+                api_key="hsk_" + "dummy_local_test_key_123456",
+                base_url=f"http://127.0.0.1:{port}",
+            ) as client:
+                health = check_memory_health(client, verify_connectivity=True)
+                assert health.healthy is True
+                assert health.reachable is True
+
+                ret = process_engineer_feedback(
+                    FeedbackMemoryPayload(
+                        organization_id="local-test",
+                        incident_id="inc-a",
+                        service_name="payment-service",
+                        symptoms="HTTP 503 HikariPool timeout",
+                        outcome="resolved",
+                        confirmed_root_cause="Unclosed checkout session",
+                        successful_fix="Closed DB session context",
+                        failed_fixes=["Pod restart"],
+                    ),
+                    client=client,
+                )
+                assert ret.status == MemoryOperationStatus.SUCCESS
+
+                rec = recall_similar_incidents(
+                    RecallQuery(organization_id="local-test", query="503", memory_enabled=True),
+                    client=client,
+                )
+                assert rec.status == MemoryOperationStatus.SUCCESS
+                assert len(rec.memories) == 1
+
+                ref = reflect_incident_patterns(
+                    ReflectQuery(organization_id="local-test", query="503", memory_enabled=True),
+                    client=client,
+                )
+                assert ref.status == MemoryOperationStatus.SUCCESS
+                assert "Local reflect insight" in (ref.insight_text or "")
+
+        assert retained_bodies
+        assert isinstance(retained_bodies[0]["items"][0]["timestamp"], str)
+        unclosed = [w for w in caught if "Unclosed" in str(w.message)]
+        assert unclosed == []
+    finally:
+        server.shutdown()
+        server.server_close()
+

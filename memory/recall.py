@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from memory.client import HindsightMemoryClient, build_org_bank_id, sanitize_provider_error
+from memory.client import (
+    HindsightMemoryClient,
+    build_org_bank_id,
+    ensure_sync_event_loop,
+    sanitize_provider_error,
+)
 from memory.redaction import redact_sensitive_text, sanitize_untrusted_text
 from memory.schemas import MemoryOperationStatus, MemoryRecord, RecallQuery, RecallResult
+
+logger = logging.getLogger("sentinel.memory")
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -173,33 +181,40 @@ def recall_similar_incidents(
             memories=[],
         )
 
+    owns_client = client is None
     memory_client = client or HindsightMemoryClient()
-    if not memory_client.is_configured:
-        return RecallResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            memories=[],
-            warnings=["Hindsight recall skipped: HINDSIGHT_API_KEY is not configured."],
-        )
-
-    kwargs = _build_recall_kwargs(query, bank_id=bank_id, verified_only=verified_only, budget=budget)
     try:
-        sdk = memory_client.get_sdk_client()
-        response = sdk.recall(**kwargs)
-        memories = _postprocess_recalled_items(response, query, verified_only=verified_only)
-        return RecallResult(
-            status=MemoryOperationStatus.SUCCESS,
-            bank_id=bank_id,
-            memories=memories,
-        )
-    except Exception as exc:
-        err = sanitize_provider_error(exc, memory_client.api_key)
-        return RecallResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            memories=[],
-            warnings=[f"Hindsight recall failed gracefully: {err}"],
-        )
+        if not memory_client.is_configured:
+            return RecallResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                memories=[],
+                warnings=["Hindsight recall skipped: HINDSIGHT_API_KEY is not configured."],
+            )
+
+        kwargs = _build_recall_kwargs(query, bank_id=bank_id, verified_only=verified_only, budget=budget)
+        try:
+            ensure_sync_event_loop()
+            sdk = memory_client.get_sdk_client()
+            response = sdk.recall(**kwargs)
+            memories = _postprocess_recalled_items(response, query, verified_only=verified_only)
+            return RecallResult(
+                status=MemoryOperationStatus.SUCCESS,
+                bank_id=bank_id,
+                memories=memories,
+            )
+        except Exception as exc:
+            err = sanitize_provider_error(exc, memory_client.api_key)
+            logger.warning("Hindsight recall failed (bank_id=%s): %s", bank_id, err)
+            return RecallResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                memories=[],
+                warnings=[f"Hindsight recall failed gracefully: {err}"],
+            )
+    finally:
+        if owns_client:
+            memory_client.close()
 
 
 async def arecall_similar_incidents(
@@ -218,30 +233,36 @@ async def arecall_similar_incidents(
             memories=[],
         )
 
+    owns_client = client is None
     memory_client = client or HindsightMemoryClient()
-    if not memory_client.is_configured:
-        return RecallResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            memories=[],
-            warnings=["Hindsight recall skipped: HINDSIGHT_API_KEY is not configured."],
-        )
-
-    kwargs = _build_recall_kwargs(query, bank_id=bank_id, verified_only=verified_only, budget=budget)
     try:
-        sdk = memory_client.get_sdk_client()
-        response = await sdk.arecall(**kwargs)
-        memories = _postprocess_recalled_items(response, query, verified_only=verified_only)
-        return RecallResult(
-            status=MemoryOperationStatus.SUCCESS,
-            bank_id=bank_id,
-            memories=memories,
-        )
-    except Exception as exc:
-        err = sanitize_provider_error(exc, memory_client.api_key)
-        return RecallResult(
-            status=MemoryOperationStatus.UNAVAILABLE,
-            bank_id=bank_id,
-            memories=[],
-            warnings=[f"Hindsight recall failed gracefully: {err}"],
-        )
+        if not memory_client.is_configured:
+            return RecallResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                memories=[],
+                warnings=["Hindsight recall skipped: HINDSIGHT_API_KEY is not configured."],
+            )
+
+        kwargs = _build_recall_kwargs(query, bank_id=bank_id, verified_only=verified_only, budget=budget)
+        try:
+            sdk = memory_client.get_sdk_client()
+            response = await sdk.arecall(**kwargs)
+            memories = _postprocess_recalled_items(response, query, verified_only=verified_only)
+            return RecallResult(
+                status=MemoryOperationStatus.SUCCESS,
+                bank_id=bank_id,
+                memories=memories,
+            )
+        except Exception as exc:
+            err = sanitize_provider_error(exc, memory_client.api_key)
+            logger.warning("Hindsight async recall failed (bank_id=%s): %s", bank_id, err)
+            return RecallResult(
+                status=MemoryOperationStatus.UNAVAILABLE,
+                bank_id=bank_id,
+                memories=[],
+                warnings=[f"Hindsight recall failed gracefully: {err}"],
+            )
+    finally:
+        if owns_client:
+            await memory_client.aclose()

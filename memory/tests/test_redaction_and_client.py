@@ -139,3 +139,52 @@ async def test_async_health_check_mocked() -> None:
     assert res.healthy is True
     assert res.reachable is True
     assert res.api_version == "1.3.2"
+
+
+def test_sanitize_provider_error_formats_api_exception_without_headers_and_empty_timeout() -> None:
+    fake_key = "hsk_" + "secret_token_9999999999999999"
+
+    class FakeApiError(Exception):
+        def __init__(self) -> None:
+            self.status = 403
+            self.reason = "Forbidden"
+            self.body = f'{{"detail": "Invalid key {fake_key}"}}'
+            self.headers = {"Authorization": f"Bearer {fake_key}"}
+
+    formatted = sanitize_provider_error(FakeApiError(), api_key=fake_key)
+    assert "FakeApiError" in formatted
+    assert "status=403" in formatted
+    assert "Forbidden" in formatted
+    assert fake_key not in formatted
+    assert "Authorization" not in formatted
+
+    assert sanitize_provider_error(TimeoutError()) == "TimeoutError"
+
+
+def test_ensure_sync_event_loop_recovers_from_closed_loop_and_stale_session() -> None:
+    import asyncio
+    from memory.client import ensure_sync_event_loop
+
+    closed_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(closed_loop)
+    closed_loop.close()
+
+    ensure_sync_event_loop()
+    current_loop = asyncio.get_event_loop()
+    assert not current_loop.is_closed()
+
+    client = HindsightMemoryClient(api_key="hsk_" + "dummy_key_for_unit_test_1234")
+    client._client = SimpleNamespace(
+        _api_client=SimpleNamespace(
+            rest_client=SimpleNamespace(
+                _pool_manager=SimpleNamespace(_loop=closed_loop)
+            )
+        )
+    )
+    assert client._has_stale_loop_session() is True
+    fresh_sdk = client.get_sdk_client()
+    assert fresh_sdk is not client._client or hasattr(fresh_sdk, "retain")
+    client.close()
+    current_loop.close()
+    asyncio.set_event_loop(None)
+
