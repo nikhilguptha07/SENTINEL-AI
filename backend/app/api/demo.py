@@ -23,4 +23,8 @@ def compare_memory_modes(
 ) -> DemoCompareResponse:
     """Run comparable analyses on the same incident with memory OFF then memory ON."""
     incident = _get_authorized_incident(payload.incident_id, user, repository)
-    return agent.compare_memory_modes(incident, include_reflect=payload.include_reflect)
+    return agent.compare_memory_modes(
+        incident,
+        user_id=user.user_id,
+        include_reflect=payload.include_reflect,
+    )

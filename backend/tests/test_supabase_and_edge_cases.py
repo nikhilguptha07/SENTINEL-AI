@@ -28,6 +28,7 @@ from backend.tests.conftest import FakeGroqSDKClient
 @dataclass
 class _FakeExecResult:
     data: list[dict[str, Any]]
+    count: int | None = None
 
 
 class _FakeTableQuery:
@@ -35,13 +36,18 @@ class _FakeTableQuery:
         self._table = table_name
         self._tables = tables
         self._filters: list[tuple[str, str, Any]] = []
+        self._or_expr: str | None = None
         self._insert_rows: list[dict[str, Any]] | None = None
         self._update_data: dict[str, Any] | None = None
         self._order_col: str | None = None
         self._order_desc = False
         self._limit: int | None = None
+        self._range: tuple[int, int] | None = None
+        self._want_count = False
 
-    def select(self, *_args: Any, **_kwargs: Any) -> "_FakeTableQuery":
+    def select(self, *_args: Any, **kwargs: Any) -> "_FakeTableQuery":
+        if kwargs.get("count") == "exact":
+            self._want_count = True
         return self
 
     def insert(self, payload: dict[str, Any]) -> "_FakeTableQuery":
@@ -64,6 +70,10 @@ class _FakeTableQuery:
         self._filters.append(("in", col, set(vals)))
         return self
 
+    def or_(self, expr: str) -> "_FakeTableQuery":
+        self._or_expr = expr
+        return self
+
     def order(self, col: str, desc: bool = False) -> "_FakeTableQuery":
         self._order_col = col
         self._order_desc = desc
@@ -73,6 +83,43 @@ class _FakeTableQuery:
         self._limit = count
         return self
 
+    def range(self, start: int, end: int) -> "_FakeTableQuery":
+        self._range = (start, end)
+        return self
+
+    @staticmethod
+    def _eval_atom(row: dict[str, Any], expr: str) -> bool:
+        col, op, val = expr.split(".", 2)
+        if op == "eq":
+            return row.get(col) == val
+        if op == "is" and val == "null":
+            return row.get(col) is None
+        return False
+
+    def _matches_or(self, row: dict[str, Any], expr: str) -> bool:
+        # Parse top-level comma-separated clauses (respecting parentheses)
+        clauses: list[str] = []
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(expr):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                clauses.append(expr[start:idx])
+                start = idx + 1
+        clauses.append(expr[start:])
+
+        for clause in clauses:
+            if clause.startswith("and(") and clause.endswith(")"):
+                sub = clause[4:-1].split(",")
+                if all(self._eval_atom(row, atom) for atom in sub):
+                    return True
+            elif self._eval_atom(row, clause):
+                return True
+        return False
+
     def _matches(self, row: dict[str, Any]) -> bool:
         for op, col, val in self._filters:
             if op == "eq" and row.get(col) != val:
@@ -81,6 +128,8 @@ class _FakeTableQuery:
                 return False
             if op == "in" and row.get(col) not in val:
                 return False
+        if self._or_expr is not None and not self._matches_or(row, self._or_expr):
+            return False
         return True
 
     def execute(self) -> _FakeExecResult:
@@ -106,9 +155,13 @@ class _FakeTableQuery:
         matched = [dict(r) for r in rows if self._matches(r)]
         if self._order_col:
             matched.sort(key=lambda r: str(r.get(self._order_col, "")), reverse=self._order_desc)
-        if self._limit is not None:
+        total_count = len(matched) if self._want_count else None
+        if self._range is not None:
+            start, end = self._range
+            matched = matched[start : end + 1]
+        elif self._limit is not None:
             matched = matched[: self._limit]
-        return _FakeExecResult(data=matched)
+        return _FakeExecResult(data=matched, count=total_count)
 
 
 class FakeSupabaseClient:
@@ -206,11 +259,11 @@ def test_supabase_repository_crud_and_metrics_with_mocked_client(
         ),
     )
     assert created.service_name == "payment-service"
-    fetched = repo.get_incident(created.incident_id)
+    fetched = repo.get_incident(created.incident_id, organization_id=org_id, user_id=user_id)
     assert fetched is not None
     assert fetched.incident_id == created.incident_id
 
-    metrics = repo.get_metrics(org_id)
+    metrics = repo.get_metrics(org_id, user_id=user_id)
     assert metrics.total_incidents == 1
     assert metrics.severity_breakdown.high == 1
 
@@ -225,8 +278,10 @@ def test_duplicate_detection_org_scoped_normalized_and_feedback_edge_cases(
     user_id: UUID,
 ) -> None:
     # Seed an active incident in ANOTHER organization with same service/logs (must NOT trigger duplicate)
+    other_owner = uuid4()
+    memory_repo.add_membership(other_owner, other_org_id, role="owner")
     memory_repo.create_incident(
-        user_id,
+        other_owner,
         IncidentCreateRequest(
             organization_id=other_org_id,
             title="Other org checkout pool timeout",
@@ -376,10 +431,11 @@ def test_failed_groq_analysis_preserves_prior_success_and_keeps_audit_record(
     first_result = success_agent.analyze_incident(
         inc,
         AnalyzeIncidentRequest(memory_enabled=False, include_reflect=False),
+        user_id=user_id,
         persist=True,
     )
     assert first_result.analysis_status == "completed"
-    refreshed_inc = memory_repo.get_incident(inc.incident_id)
+    refreshed_inc = memory_repo.get_incident(inc.incident_id, user_id=user_id, organization_id=org_id)
     assert refreshed_inc is not None
     assert refreshed_inc.status == "investigating"
     prior_severity = refreshed_inc.classified_severity
@@ -396,21 +452,22 @@ def test_failed_groq_analysis_preserves_prior_success_and_keeps_audit_record(
     failed_result = failing_agent.analyze_incident(
         refreshed_inc,
         AnalyzeIncidentRequest(memory_enabled=False, include_reflect=False),
+        user_id=user_id,
         persist=True,
     )
     assert failed_result.analysis_status == "failed"
 
-    after_failure = memory_repo.get_incident(inc.incident_id)
+    after_failure = memory_repo.get_incident(inc.incident_id, user_id=user_id, organization_id=org_id)
     assert after_failure is not None
     assert after_failure.classified_severity == prior_severity
     assert after_failure.status == "investigating"
 
     # Previous successful analysis preserved as latest_analysis
-    latest = memory_repo.get_latest_analysis(inc.incident_id)
+    latest = memory_repo.get_latest_analysis(inc.incident_id, user_id=user_id, organization_id=org_id)
     assert latest is not None
     assert latest.analysis_id == first_result.analysis_id
 
     # Failed analysis record remains persisted for auditing
-    audited_failed = memory_repo.get_analysis(failed_result.analysis_id)
+    audited_failed = memory_repo.get_analysis(failed_result.analysis_id, user_id=user_id, organization_id=org_id)
     assert audited_failed is not None
     assert audited_failed.analysis_status == "failed"

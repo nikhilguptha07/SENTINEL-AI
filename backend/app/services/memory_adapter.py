@@ -40,7 +40,12 @@ class MemoryAdapter(Protocol):
     def reflect(self, query: ReflectQuery) -> ReflectResult:
         """Synthesize cross-incident patterns from recalled historical evidence."""
 
-    def retain_feedback(self, payload: FeedbackMemoryPayload) -> RetainResult:
+    def retain_feedback(
+        self,
+        payload: FeedbackMemoryPayload,
+        *,
+        document_id: str | None = None,
+    ) -> RetainResult:
         """Persist verified engineer feedback into the organization's memory bank."""
 
 
@@ -117,7 +122,13 @@ class HindsightMemoryAdapter:
                 warnings=["Hindsight reflect failed unexpectedly; continuing without reflection."],
             )
 
-    def retain_feedback(self, payload: FeedbackMemoryPayload) -> RetainResult:
+    def retain_feedback(
+        self,
+        payload: FeedbackMemoryPayload,
+        *,
+        document_id: str | None = None,
+    ) -> RetainResult:
+        del document_id  # memory.schemas.FeedbackMemoryPayload does not expose document_id yet.
         bank_id = self.bank_id_for_org(payload.organization_id)
         sanitized_payload = _sanitize_feedback_payload(payload)
         try:
@@ -249,11 +260,16 @@ class MockMemoryAdapter:
             warnings=[],
         )
 
-    def retain_feedback(self, payload: FeedbackMemoryPayload) -> RetainResult:
+    def retain_feedback(
+        self,
+        payload: FeedbackMemoryPayload,
+        *,
+        document_id: str | None = None,
+    ) -> RetainResult:
         bank_id = self.bank_id_for_org(payload.organization_id)
         sanitized = _sanitize_feedback_payload(payload)
         narrative = format_feedback_narrative(sanitized)
-        doc_id = f"mock_mem_{uuid4().hex[:10]}"
+        doc_id = document_id or f"mock_mem_{uuid4().hex[:10]}"
         record = MemoryRecord(
             memory_id=doc_id,
             incident_ref=sanitized.incident_id,
@@ -277,7 +293,14 @@ class MockMemoryAdapter:
             recorded_at=sanitized.verified_at,
         )
         with self._lock:
-            self._banks.setdefault(bank_id, []).append(record)
+            bank = self._banks.setdefault(bank_id, [])
+            # Mirror Hindsight's document_id upsert semantics: replace prior record with same ID.
+            for idx, existing in enumerate(bank):
+                if existing.memory_id == doc_id:
+                    bank[idx] = record
+                    break
+            else:
+                bank.append(record)
         return RetainResult(
             status=MemoryOperationStatus.SUCCESS,
             bank_id=bank_id,

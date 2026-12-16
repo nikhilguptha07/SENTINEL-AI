@@ -35,7 +35,7 @@ def _get_authorized_incident(
     user: AuthenticatedUser,
     repository: IncidentRepository,
 ) -> IncidentResponse:
-    incident = repository.get_incident(incident_id)
+    incident = repository.get_incident(incident_id, user_id=user.user_id)
     if incident is None:
         raise AppError(
             status_code=404,
@@ -94,6 +94,7 @@ def list_incidents(
         severity=str(severity.value) if severity else None,
         limit=limit,
         offset=offset,
+        user_id=user.user_id,
     )
     return IncidentListResponse(items=items, total=total, limit=limit, offset=offset)
 
@@ -106,8 +107,16 @@ def get_incident_details(
 ) -> IncidentDetailResponse:
     """Return full incident details, latest AI analysis, and feedback history."""
     incident = _get_authorized_incident(incident_id, user, repository)
-    latest_analysis = repository.get_latest_analysis(incident_id)
-    feedback_history = repository.list_feedback_for_incident(incident_id)
+    latest_analysis = repository.get_latest_analysis(
+        incident_id,
+        organization_id=incident.organization_id,
+        user_id=user.user_id,
+    )
+    feedback_history = repository.list_feedback_for_incident(
+        incident_id,
+        organization_id=incident.organization_id,
+        user_id=user.user_id,
+    )
     return IncidentDetailResponse(
         **incident.model_dump(),
         latest_analysis=latest_analysis,
@@ -125,7 +134,7 @@ def analyze_incident(
 ) -> AnalysisResponse:
     """Analyze an incident using Groq and (when enabled) Hindsight memory."""
     incident = _get_authorized_incident(incident_id, user, repository)
-    return agent.analyze_incident(incident, payload, persist=True)
+    return agent.analyze_incident(incident, payload, user_id=user.user_id, persist=True)
 
 
 @router.post(
@@ -143,7 +152,11 @@ def submit_incident_feedback(
     """Submit engineer verification feedback and retain verified learning in Hindsight."""
     incident = _get_authorized_incident(incident_id, user, repository)
     if payload.analysis_id is not None:
-        linked = repository.get_analysis(payload.analysis_id)
+        linked = repository.get_analysis(
+            payload.analysis_id,
+            organization_id=incident.organization_id,
+            user_id=user.user_id,
+        )
         if linked is None or linked.incident_id != incident.incident_id:
             raise AppError(
                 status_code=404,
@@ -163,4 +176,4 @@ def get_incident_memories(
 ) -> IncidentMemoriesResponse:
     """Return stored memory references and optional live Hindsight recall/reflect trace."""
     incident = _get_authorized_incident(incident_id, user, repository)
-    return agent.get_incident_memories(incident, refresh=refresh)
+    return agent.get_incident_memories(incident, user_id=user.user_id, refresh=refresh)

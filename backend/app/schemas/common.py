@@ -61,6 +61,19 @@ class MemoryOperation(str, Enum):
     REFLECT = "reflect"
 
 
+class OrgRole(str, Enum):
+    OWNER = "owner"
+    ADMIN = "admin"
+    MEMBER = "member"
+
+
+class RetentionJobStatus(str, Enum):
+    PENDING = "pending"
+    CLAIMED = "claimed"
+    RETRY_PENDING = "retry_pending"
+    COMPLETED = "completed"
+
+
 class ContractModel(BaseModel):
     """Base schema enforcing consistent UTC timestamp serialization."""
 

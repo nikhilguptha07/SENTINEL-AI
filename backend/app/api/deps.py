@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import lru_cache
 from uuid import UUID
 
@@ -13,6 +14,7 @@ from backend.app.core.security import AuthenticatedUser
 from backend.app.repositories.base import IncidentRepository
 from backend.app.repositories.memory_repo import InMemoryIncidentRepository
 from backend.app.repositories.supabase_repo import SupabaseIncidentRepository
+from backend.app.schemas.common import OrgRole
 from backend.app.services.groq_service import GroqIncidentAnalyzer
 from backend.app.services.incident_agent import IncidentAgentService
 from backend.app.services.memory_adapter import (
@@ -68,15 +70,32 @@ def get_incident_agent(
     )
 
 
+ALL_ORG_ROLES: tuple[OrgRole, ...] = (OrgRole.OWNER, OrgRole.ADMIN, OrgRole.MEMBER)
+
+
+def require_org_role(
+    repository: IncidentRepository,
+    user: AuthenticatedUser,
+    organization_id: UUID,
+    *,
+    allowed_roles: Iterable[OrgRole] = ALL_ORG_ROLES,
+) -> str:
+    """Verify organization membership and server-side role from ``organization_members``."""
+    role = repository.get_org_member_role(user.user_id, organization_id)
+    allowed_values = {r.value for r in allowed_roles}
+    if role is None or role not in allowed_values:
+        raise AppError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="You do not have permission to perform this action in this organization.",
+        )
+    return role
+
+
 def require_org_membership(
     repository: IncidentRepository,
     user: AuthenticatedUser,
     organization_id: UUID,
 ) -> None:
-    """Enforce tenant membership or raise ``403 Forbidden``."""
-    if not repository.is_org_member(user.user_id, organization_id):
-        raise AppError(
-            status_code=403,
-            code="FORBIDDEN",
-            message="You do not have access to this organization.",
-        )
+    """Enforce tenant membership and valid server-side role or raise ``403 Forbidden``."""
+    require_org_role(repository, user, organization_id, allowed_roles=ALL_ORG_ROLES)

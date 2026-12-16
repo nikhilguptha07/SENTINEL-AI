@@ -71,13 +71,23 @@ class Settings(BaseSettings):
         return bool(self.hindsight_api_key and "your_hindsight_api_key" not in self.hindsight_api_key)
 
     @property
-    def supabase_configured(self) -> bool:
-        """Return True when Supabase URL and anon/service keys are populated."""
-        return bool(
-            self.supabase_url
-            and "your-project-ref" not in self.supabase_url
-            and (self.supabase_service_role_key or self.supabase_anon_key)
+    def supabase_auth_configured(self) -> bool:
+        """Return True when Supabase URL and public anon/publishable key are configured."""
+        has_url = bool(self.supabase_url and "your-project-ref" not in self.supabase_url)
+        has_anon = bool(
+            self.supabase_anon_key and "your_supabase_anon_key" not in self.supabase_anon_key
         )
+        return has_url and has_anon
+
+    @property
+    def supabase_configured(self) -> bool:
+        """Return True when Supabase URL and service-role key are configured for backend DB access."""
+        has_url = bool(self.supabase_url and "your-project-ref" not in self.supabase_url)
+        has_service = bool(
+            self.supabase_service_role_key
+            and "your_supabase_service_role_key" not in self.supabase_service_role_key
+        )
+        return has_url and has_service
 
 
 @lru_cache(maxsize=1)

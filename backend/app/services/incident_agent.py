@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 from uuid import UUID, uuid4
 
+from backend.app.core.errors import AppError
 from backend.app.core.logging import log_audit_event
 from backend.app.core.sanitization import extract_log_signatures, redact_secrets
 from backend.app.repositories.base import IncidentRepository
@@ -22,6 +25,7 @@ from backend.app.schemas.common import (
     EvidenceType,
     IncidentStatus,
     MemoryOperation,
+    RetentionJobStatus,
     Severity,
     utc_now,
 )
@@ -41,8 +45,36 @@ def _enum_val(value: Any) -> Any:
     return getattr(value, "value", value)
 
 
+def build_feedback_idempotency_key(
+    organization_id: UUID,
+    incident_id: UUID,
+    payload: FeedbackCreateRequest,
+) -> str:
+    """Build a stable deterministic idempotency key for a feedback submission."""
+    canonical = json.dumps(
+        {
+            "organization_id": str(organization_id),
+            "incident_id": str(incident_id),
+            "analysis_id": str(payload.analysis_id) if payload.analysis_id else None,
+            "outcome": str(_enum_val(payload.outcome)),
+            "confirmed_root_cause": (payload.confirmed_root_cause or "").strip() or None,
+            "successful_fix": (payload.successful_fix or "").strip() or None,
+            "failed_fixes": [item.strip() for item in payload.failed_fixes if item.strip()],
+            "engineer_notes": (payload.engineer_notes or "").strip() or None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return f"fb_{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def build_feedback_document_id(feedback_id: UUID) -> str:
+    """Build a deterministic Hindsight document_id tied to a single feedback record."""
+    return f"sentinel-fb-{feedback_id}"
+
+
 class IncidentAgentService:
-    """Coordinates incident analysis, feedback retention, and memory ON/OFF comparisons."""
+    """Coordinates incident analysis, DB-backed feedback retention jobs, and memory comparisons."""
 
     def __init__(
         self,
@@ -86,10 +118,16 @@ class IncidentAgentService:
                 kinds.add(parts[3])
         return kinds
 
-    def _detect_duplicate_incidents(self, incident: IncidentResponse) -> list[str]:
+    def _detect_duplicate_incidents(
+        self,
+        incident: IncidentResponse,
+        *,
+        user_id: UUID,
+    ) -> list[str]:
         """Identify active open/investigating incidents in the same org with matching service and log signatures."""
         try:
             candidates, _ = self._repo.list_incidents(
+                user_id=user_id,
                 organization_ids=[incident.organization_id],
                 limit=50,
                 offset=0,
@@ -115,7 +153,11 @@ class IncidentAgentService:
             if self._normalize_service_name(item.service_name) != target_service:
                 continue
 
-            other_full = self._repo.get_incident(item.incident_id)
+            other_full = self._repo.get_incident(
+                item.incident_id,
+                user_id=user_id,
+                organization_id=incident.organization_id,
+            )
             if other_full is None or other_full.organization_id != incident.organization_id:
                 continue
 
@@ -147,10 +189,11 @@ class IncidentAgentService:
         incident: IncidentResponse,
         request: AnalyzeIncidentRequest,
         *,
+        user_id: UUID,
         persist: bool = True,
     ) -> AnalysisResponse:
         """Execute incident analysis with strict Memory ON/OFF isolation."""
-        warnings: list[str] = self._detect_duplicate_incidents(incident)
+        warnings: list[str] = self._detect_duplicate_incidents(incident, user_id=user_id)
         recalled_items: list[RecalledMemoryItem] = []
         recalled_texts: list[str] = []
         evidence_refs: list[EvidenceReference] = self._build_log_evidence(incident.error_logs)
@@ -202,18 +245,24 @@ class IncidentAgentService:
                         )
                     )
                 if persist:
-                    self._repo.save_memory_reference(
-                        organization_id=incident.organization_id,
-                        incident_id=incident.incident_id,
-                        bank_id=bank_id,
-                        operation=MemoryOperation.RECALL.value,
-                        hindsight_document_id=(
-                            recalled_items[0].memory_id if recalled_items else None
-                        ),
-                        verified=any(item.verified for item in recalled_items),
-                        summary=f"Recalled {len(recalled_items)} historical memory record(s).",
-                        metadata={"recalled_count": len(recalled_items)},
-                    )
+                    try:
+                        self._repo.save_memory_reference(
+                            organization_id=incident.organization_id,
+                            incident_id=incident.incident_id,
+                            bank_id=bank_id,
+                            operation=MemoryOperation.RECALL.value,
+                            hindsight_document_id=(
+                                recalled_items[0].memory_id if recalled_items else None
+                            ),
+                            verified=any(item.verified for item in recalled_items),
+                            summary=f"Recalled {len(recalled_items)} historical memory record(s).",
+                            user_id=user_id,
+                            metadata={"recalled_count": len(recalled_items)},
+                        )
+                    except AppError:
+                        warnings.append(
+                            "Memory recall audit reference could not be persisted to database."
+                        )
 
             if request.include_reflect and not degraded_no_memory:
                 reflect_res = self._memory.reflect(
@@ -241,16 +290,22 @@ class IncidentAgentService:
                         )
                     )
                     if persist:
-                        self._repo.save_memory_reference(
-                            organization_id=incident.organization_id,
-                            incident_id=incident.incident_id,
-                            bank_id=bank_id,
-                            operation=MemoryOperation.REFLECT.value,
-                            hindsight_document_id=None,
-                            verified=False,
-                            summary=reflection_insight[:280],
-                            metadata={},
-                        )
+                        try:
+                            self._repo.save_memory_reference(
+                                organization_id=incident.organization_id,
+                                incident_id=incident.incident_id,
+                                bank_id=bank_id,
+                                operation=MemoryOperation.REFLECT.value,
+                                hindsight_document_id=None,
+                                verified=False,
+                                summary=reflection_insight[:280],
+                                user_id=user_id,
+                                metadata={},
+                            )
+                        except AppError:
+                            warnings.append(
+                                "Memory reflect audit reference could not be persisted to database."
+                            )
 
         now = utc_now()
         analysis_id = uuid4()
@@ -259,9 +314,11 @@ class IncidentAgentService:
             groq_result = self._groq.analyze_incident(
                 title=incident.title,
                 service_name=incident.service_name,
-                environment=str(incident.environment),
+                environment=str(_enum_val(incident.environment)),
                 reported_severity=(
-                    str(incident.reported_severity) if incident.reported_severity else None
+                    str(_enum_val(incident.reported_severity))
+                    if incident.reported_severity
+                    else None
                 ),
                 description=incident.description,
                 error_logs=incident.error_logs,
@@ -341,7 +398,11 @@ class IncidentAgentService:
             )
 
         if persist:
-            saved = self._repo.save_analysis(incident.organization_id, analysis)
+            saved = self._repo.save_analysis(
+                incident.organization_id,
+                analysis,
+                user_id=user_id,
+            )
             if _enum_val(saved.analysis_status) != AnalysisStatus.FAILED.value:
                 new_status = (
                     IncidentStatus.INVESTIGATING.value
@@ -350,6 +411,8 @@ class IncidentAgentService:
                 )
                 self._repo.update_incident_after_analysis(
                     incident.incident_id,
+                    user_id=user_id,
+                    organization_id=incident.organization_id,
                     classified_severity=str(_enum_val(saved.severity)),
                     new_status=new_status,
                 )
@@ -365,67 +428,249 @@ class IncidentAgentService:
             return saved
         return analysis
 
+    @staticmethod
+    def _matches_feedback(existing: Any, payload: FeedbackCreateRequest) -> bool:
+        return (
+            existing.analysis_id == payload.analysis_id
+            and _enum_val(existing.outcome) == _enum_val(payload.outcome)
+            and (existing.confirmed_root_cause or None) == (payload.confirmed_root_cause or None)
+            and (existing.successful_fix or None) == (payload.successful_fix or None)
+            and list(existing.failed_fixes or []) == list(payload.failed_fixes or [])
+            and (existing.engineer_notes or None) == (payload.engineer_notes or None)
+        )
+
+    def _find_exact_feedback_retain_ref(
+        self,
+        *,
+        incident: IncidentResponse,
+        feedback_id: UUID,
+        user_id: UUID,
+    ) -> Any | None:
+        refs = self._repo.list_memory_references(
+            incident.incident_id,
+            user_id=user_id,
+            organization_id=incident.organization_id,
+        )
+        return next(
+            (
+                ref
+                for ref in reversed(refs)
+                if ref.feedback_id == feedback_id
+                and _enum_val(ref.operation) == MemoryOperation.RETAIN.value
+            ),
+            None,
+        )
+
     def process_feedback(
         self,
         incident: IncidentResponse,
         user_id: UUID,
         payload: FeedbackCreateRequest,
+        *,
+        worker_id: str | None = None,
+        lease_seconds: int = 30,
     ) -> FeedbackResponse:
-        """Persist engineer feedback and retain verified outcomes in Hindsight when enabled."""
+        """Persist engineer feedback and execute DB-backed, lease-fenced memory retention."""
         warnings: list[str] = []
-        memory_retained = False
-        memory_reference_id: str | None = None
         org_id_str = str(incident.organization_id)
         bank_id = self._memory.bank_id_for_org(org_id_str)
+        active_worker = worker_id or f"worker_{uuid4().hex[:8]}"
+        idempotency_key = build_feedback_idempotency_key(
+            incident.organization_id,
+            incident.incident_id,
+            payload,
+        )
 
-        if payload.retain_in_memory:
+        existing_history = self._repo.list_feedback_for_incident(
+            incident.incident_id,
+            user_id=user_id,
+            organization_id=incident.organization_id,
+        )
+        feedback_record = next(
+            (fb for fb in reversed(existing_history) if self._matches_feedback(fb, payload)),
+            None,
+        )
+        is_duplicate_submission = feedback_record is not None
+
+        if feedback_record is None:
+            feedback_record = self._repo.save_feedback(
+                organization_id=incident.organization_id,
+                incident_id=incident.incident_id,
+                user_id=user_id,
+                payload=payload,
+                retained_in_memory=False,
+            )
+            if _enum_val(payload.outcome) == "resolved":
+                self._repo.update_incident_status(
+                    incident.incident_id,
+                    IncidentStatus.RESOLVED.value,
+                    user_id=user_id,
+                    organization_id=incident.organization_id,
+                )
+
+        if not payload.retain_in_memory:
+            exact_ref = self._find_exact_feedback_retain_ref(
+                incident=incident,
+                feedback_id=feedback_record.feedback_id,
+                user_id=user_id,
+            )
+            mem_ref_id = (
+                (exact_ref.hindsight_document_id or str(exact_ref.memory_reference_id))
+                if exact_ref is not None
+                else None
+            )
+            if is_duplicate_submission:
+                warnings.append("Duplicate feedback submission handled idempotently.")
+            return FeedbackResponse(
+                feedback_id=feedback_record.feedback_id,
+                incident_id=incident.incident_id,
+                outcome=feedback_record.outcome,
+                memory_retained=bool(feedback_record.retained_in_memory),
+                memory_reference_id=mem_ref_id,
+                warnings=warnings,
+                created_at=feedback_record.created_at,
+            )
+
+        deterministic_doc_id = build_feedback_document_id(feedback_record.feedback_id)
+        job, claim_token = self._repo.claim_feedback_retention_job(
+            organization_id=incident.organization_id,
+            incident_id=incident.incident_id,
+            feedback_id=feedback_record.feedback_id,
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+            hindsight_document_id=deterministic_doc_id,
+            worker_id=active_worker,
+            lease_seconds=lease_seconds,
+        )
+
+        if claim_token is None:
+            if _enum_val(job.status) == RetentionJobStatus.COMPLETED.value:
+                return FeedbackResponse(
+                    feedback_id=feedback_record.feedback_id,
+                    incident_id=incident.incident_id,
+                    outcome=feedback_record.outcome,
+                    memory_retained=True,
+                    memory_reference_id=job.memory_reference_id or job.hindsight_document_id,
+                    warnings=["Duplicate feedback submission handled idempotently."],
+                    created_at=feedback_record.created_at,
+                )
+            return FeedbackResponse(
+                feedback_id=feedback_record.feedback_id,
+                incident_id=incident.incident_id,
+                outcome=feedback_record.outcome,
+                memory_retained=False,
+                memory_reference_id=None,
+                warnings=["Feedback retention is currently claimed by another active worker."],
+                created_at=feedback_record.created_at,
+            )
+
+        exact_ref = self._find_exact_feedback_retain_ref(
+            incident=incident,
+            feedback_id=feedback_record.feedback_id,
+            user_id=user_id,
+        )
+        memory_retained = False
+        memory_reference_id: str | None = None
+
+        if exact_ref is not None:
+            # Prior attempt already saved the exact memory_references row for this feedback; reconcile job & flag.
+            memory_reference_id = (
+                exact_ref.hindsight_document_id or str(exact_ref.memory_reference_id)
+            )
+            try:
+                self._repo.mark_feedback_memory_retained(
+                    feedback_record.feedback_id,
+                    organization_id=incident.organization_id,
+                    user_id=user_id,
+                )
+                self._repo.complete_feedback_retention_job(
+                    job_id=job.job_id,
+                    organization_id=incident.organization_id,
+                    feedback_id=feedback_record.feedback_id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    hindsight_document_id=job.hindsight_document_id,
+                    memory_reference_id=memory_reference_id,
+                )
+                memory_retained = True
+                warnings.append("Reconciled prior feedback retention record idempotently.")
+            except AppError as exc:
+                warnings.append(exc.message)
+        else:
             retain_res = self._memory.retain_feedback(
                 FeedbackMemoryPayload(
                     organization_id=org_id_str,
                     incident_id=str(incident.incident_id),
                     service_name=incident.service_name,
-                    environment=str(incident.environment),
+                    environment=str(_enum_val(incident.environment)),
                     symptoms=f"{incident.title}. {incident.description[:400]}",
-                    outcome=str(payload.outcome),
+                    outcome=str(_enum_val(payload.outcome)),
                     confirmed_root_cause=payload.confirmed_root_cause,
                     successful_fix=payload.successful_fix,
                     failed_fixes=payload.failed_fixes,
                     engineer_notes=payload.engineer_notes,
-                )
+                ),
+                document_id=job.hindsight_document_id,
             )
             warnings.extend(retain_res.warnings)
+
             if retain_res.status == MemoryOperationStatus.SUCCESS:
-                memory_retained = True
-                memory_reference_id = retain_res.document_id
-
-        feedback_record = self._repo.save_feedback(
-            organization_id=incident.organization_id,
-            incident_id=incident.incident_id,
-            user_id=user_id,
-            payload=payload,
-            retained_in_memory=memory_retained,
-        )
-
-        if _enum_val(payload.outcome) == "resolved":
-            self._repo.update_incident_status(
-                incident.incident_id,
-                IncidentStatus.RESOLVED.value,
-            )
-
-        if memory_retained:
-            mem_ref = self._repo.save_memory_reference(
-                organization_id=incident.organization_id,
-                incident_id=incident.incident_id,
-                feedback_id=feedback_record.feedback_id,
-                bank_id=bank_id,
-                operation=MemoryOperation.RETAIN.value,
-                hindsight_document_id=memory_reference_id,
-                verified=True,
-                summary="Confirmed root cause and remediation feedback retained in Hindsight.",
-                metadata={"outcome": str(payload.outcome)},
-            )
-            if memory_reference_id is None:
-                memory_reference_id = str(mem_ref.memory_reference_id)
+                persisted_doc_id = retain_res.document_id or job.hindsight_document_id
+                memory_reference_id = persisted_doc_id
+                try:
+                    mem_ref = self._repo.save_memory_reference(
+                        organization_id=incident.organization_id,
+                        incident_id=incident.incident_id,
+                        feedback_id=feedback_record.feedback_id,
+                        bank_id=bank_id,
+                        operation=MemoryOperation.RETAIN.value,
+                        hindsight_document_id=persisted_doc_id,
+                        verified=True,
+                        summary="Confirmed root cause and remediation feedback retained in Hindsight.",
+                        user_id=user_id,
+                        metadata={
+                            "outcome": str(_enum_val(payload.outcome)),
+                            "idempotency_key": idempotency_key,
+                        },
+                    )
+                    if memory_reference_id is None:
+                        memory_reference_id = str(mem_ref.memory_reference_id)
+                    self._repo.mark_feedback_memory_retained(
+                        feedback_record.feedback_id,
+                        organization_id=incident.organization_id,
+                        user_id=user_id,
+                    )
+                    self._repo.complete_feedback_retention_job(
+                        job_id=job.job_id,
+                        organization_id=incident.organization_id,
+                        feedback_id=feedback_record.feedback_id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        hindsight_document_id=persisted_doc_id,
+                        memory_reference_id=memory_reference_id,
+                    )
+                    memory_retained = True
+                except AppError as exc:
+                    if exc.code == "STALE_WORKER_CLAIM":
+                        warnings.append(
+                            "Worker lease expired before completion; stale completion rejected."
+                        )
+                    else:
+                        warnings.append(
+                            "Verified outcome retained in Hindsight, but local database audit reconciliation failed."
+                        )
+            else:
+                try:
+                    self._repo.fail_feedback_retention_job(
+                        job_id=job.job_id,
+                        organization_id=incident.organization_id,
+                        feedback_id=feedback_record.feedback_id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        error_message="; ".join(retain_res.warnings) or str(retain_res.status),
+                    )
+                except AppError:
+                    pass
 
         log_audit_event(
             "incident.feedback_submitted",
@@ -449,12 +694,17 @@ class IncidentAgentService:
         self,
         incident: IncidentResponse,
         *,
+        user_id: UUID,
         refresh: bool = False,
     ) -> IncidentMemoriesResponse:
         """Return stored memory references and optional live recall/reflect trace."""
         org_id_str = str(incident.organization_id)
         bank_id = self._memory.bank_id_for_org(org_id_str)
-        items = self._repo.list_memory_references(incident.incident_id)
+        items = self._repo.list_memory_references(
+            incident.incident_id,
+            user_id=user_id,
+            organization_id=incident.organization_id,
+        )
         live_recall: list[RecalledMemoryItem] | None = None
         live_reflect: str | None = None
         warnings: list[str] = []
@@ -509,6 +759,7 @@ class IncidentAgentService:
         self,
         incident: IncidentResponse,
         *,
+        user_id: UUID,
         include_reflect: bool = True,
     ) -> DemoCompareResponse:
         """Run stateless (memory OFF) and memory-augmented (memory ON) analyses on the same incident."""
@@ -519,6 +770,7 @@ class IncidentAgentService:
                 include_reflect=False,
                 max_recalled_memories=5,
             ),
+            user_id=user_id,
             persist=False,
         )
         with_memory = self.analyze_incident(
@@ -528,6 +780,7 @@ class IncidentAgentService:
                 include_reflect=include_reflect,
                 max_recalled_memories=5,
             ),
+            user_id=user_id,
             persist=False,
         )
         had_reflection = any(

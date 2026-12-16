@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from backend.app.schemas.common import ContractModel, FeedbackOutcome
+from backend.app.schemas.common import ContractModel, FeedbackOutcome, RetentionJobStatus
 
 
 class FeedbackCreateRequest(ContractModel):
@@ -54,3 +54,23 @@ class FeedbackRecordItem(ContractModel):
     engineer_notes: str | None = None
     retained_in_memory: bool = False
     created_at: datetime
+
+
+class FeedbackRetentionJob(ContractModel):
+    """Database-backed retention job tracking leases, fencing tokens, and idempotency."""
+
+    job_id: UUID
+    organization_id: UUID
+    incident_id: UUID
+    feedback_id: UUID
+    idempotency_key: str
+    hindsight_document_id: str
+    status: RetentionJobStatus
+    claim_token: str | None = None
+    claimed_by_worker: str | None = None
+    lease_expires_at: datetime | None = None
+    attempt_count: int = Field(default=0, ge=0)
+    last_error: str | None = None
+    memory_reference_id: str | None = None
+    created_at: datetime
+    updated_at: datetime

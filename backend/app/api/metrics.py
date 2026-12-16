@@ -34,4 +34,4 @@ def get_metrics(
                 message="Caller does not belong to any organization.",
             )
         target_org_id = org_ids[0]
-    return repository.get_metrics(target_org_id)
+    return repository.get_metrics(target_org_id, user_id=user.user_id)

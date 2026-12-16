@@ -90,6 +90,7 @@ def test_memory_disabled_strictly_bypasses_hindsight_calls(
     result = agent.analyze_incident(
         incident,
         AnalyzeIncidentRequest(memory_enabled=False, include_reflect=True),
+        user_id=user_id,
     )
 
     assert spy_memory.recall_calls == 0
@@ -135,6 +136,7 @@ def test_memory_enabled_recalls_and_reflects_within_org_only(
     res_b = agent.analyze_incident(
         inc_b,
         AnalyzeIncidentRequest(memory_enabled=True, include_reflect=True),
+        user_id=user_id,
     )
     assert res_b.analysis_status == AnalysisStatus.COMPLETED
     assert len(res_b.recalled_memories) == 1
@@ -147,6 +149,7 @@ def test_memory_enabled_recalls_and_reflects_within_org_only(
     res_other = agent.analyze_incident(
         inc_other,
         AnalyzeIncidentRequest(memory_enabled=True, include_reflect=True),
+        user_id=user_id,
     )
     assert res_other.recalled_memories == []
 
@@ -175,6 +178,7 @@ def test_hindsight_unavailable_degrades_gracefully_and_groq_failure_marks_failed
     degraded = agent.analyze_incident(
         incident,
         AnalyzeIncidentRequest(memory_enabled=True, include_reflect=True),
+        user_id=user_id,
     )
     assert degraded.analysis_status == AnalysisStatus.DEGRADED_NO_MEMORY
     assert degraded.recalled_memories == []
@@ -196,6 +200,7 @@ def test_hindsight_unavailable_degrades_gracefully_and_groq_failure_marks_failed
     failed = failing_agent.analyze_incident(
         incident,
         AnalyzeIncidentRequest(memory_enabled=False, include_reflect=False),
+        user_id=user_id,
     )
     assert failed.analysis_status == AnalysisStatus.FAILED
     assert failed.root_cause_hypotheses == []

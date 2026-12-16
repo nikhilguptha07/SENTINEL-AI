@@ -15,6 +15,7 @@ class MemoryReferenceItem(ContractModel):
     """Stored audit entry for a Hindsight memory operation."""
 
     memory_reference_id: UUID
+    feedback_id: UUID | None = Field(default=None, exclude=True)
     operation: MemoryOperation
     hindsight_document_id: str | None = None
     verified: bool

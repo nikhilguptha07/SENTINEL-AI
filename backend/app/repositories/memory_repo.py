@@ -2,45 +2,105 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from threading import RLock
 from typing import Any
 from uuid import UUID, uuid4
 
+from backend.app.core.errors import AppError
+from backend.app.core.sanitization import redact_secrets
 from backend.app.schemas.analysis import AnalysisResponse
-from backend.app.schemas.common import IncidentStatus, MemoryOperation, Severity, utc_now
-from backend.app.schemas.feedback import FeedbackCreateRequest, FeedbackRecordItem
+from backend.app.schemas.common import (
+    IncidentStatus,
+    MemoryOperation,
+    OrgRole,
+    RetentionJobStatus,
+    Severity,
+    utc_now,
+)
+from backend.app.schemas.feedback import (
+    FeedbackCreateRequest,
+    FeedbackRecordItem,
+    FeedbackRetentionJob,
+)
 from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
 from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse, SeverityBreakdown
 
 
 class InMemoryIncidentRepository:
-    """In-memory implementation of ``IncidentRepository`` with strict org isolation."""
+    """In-memory implementation of ``IncidentRepository`` with strict user/org isolation."""
 
     def __init__(self) -> None:
         self._lock = RLock()
         self._memberships: dict[UUID, set[UUID]] = {}
+        self._member_roles: dict[tuple[UUID, UUID], str] = {}
         self._incidents: dict[UUID, IncidentResponse] = {}
         self._analyses: dict[UUID, AnalysisResponse] = {}
+        self._analysis_orgs: dict[UUID, UUID] = {}
         self._analyses_by_incident: dict[UUID, list[UUID]] = {}
-        self._feedback_by_incident: dict[UUID, list[FeedbackRecordItem]] = {}
+        self._feedback_by_id: dict[UUID, FeedbackRecordItem] = {}
+        self._feedback_orgs: dict[UUID, UUID] = {}
+        self._feedback_incidents: dict[UUID, UUID] = {}
+        self._feedback_by_incident: dict[UUID, list[UUID]] = {}
         self._memory_refs_by_incident: dict[UUID, list[MemoryReferenceItem]] = {}
         self._memory_refs_by_org: dict[UUID, list[MemoryReferenceItem]] = {}
-        self._feedback_by_org: dict[UUID, list[FeedbackRecordItem]] = {}
+        self._feedback_by_org: dict[UUID, list[UUID]] = {}
+        self._retention_jobs_by_id: dict[UUID, FeedbackRetentionJob] = {}
+        self._retention_job_by_key: dict[tuple[UUID, str], UUID] = {}
+        self._retention_job_by_feedback: dict[UUID, UUID] = {}
 
-    def add_membership(self, user_id: UUID, organization_id: UUID) -> None:
-        """Register an organization membership (used by tests and local dev fixtures)."""
+    def add_membership(
+        self,
+        user_id: UUID,
+        organization_id: UUID,
+        role: str = OrgRole.MEMBER.value,
+    ) -> None:
+        """Register an organization membership with server-validated role."""
+        validated_role = OrgRole(role).value
         with self._lock:
             self._memberships.setdefault(user_id, set()).add(organization_id)
+            self._member_roles[(user_id, organization_id)] = validated_role
 
     def is_org_member(self, user_id: UUID, organization_id: UUID) -> bool:
+        return self.get_org_member_role(user_id, organization_id) is not None
+
+    def get_org_member_role(self, user_id: UUID, organization_id: UUID) -> str | None:
         with self._lock:
-            return organization_id in self._memberships.get(user_id, set())
+            if organization_id not in self._memberships.get(user_id, set()):
+                return None
+            return self._member_roles.get((user_id, organization_id), OrgRole.MEMBER.value)
+
+    def _require_org_member(self, user_id: UUID | None, organization_id: UUID) -> None:
+        if user_id is None or not self.is_org_member(user_id, organization_id):
+            raise AppError(
+                status_code=403,
+                code="FORBIDDEN",
+                message="You do not have access to this organization.",
+            )
+
+    def _resolve_authorized_org_ids(
+        self,
+        *,
+        user_id: UUID | None,
+        organization_id: UUID | None,
+    ) -> set[UUID]:
+        if user_id is None:
+            raise AppError(
+                status_code=403,
+                code="FORBIDDEN",
+                message="Verified user identity is required for database operations.",
+            )
+        if organization_id is not None:
+            self._require_org_member(user_id, organization_id)
+            return {organization_id}
+        return set(self.get_user_organization_ids(user_id))
 
     def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
         with self._lock:
             return sorted(self._memberships.get(user_id, set()), key=str)
 
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
+        self._require_org_member(user_id, payload.organization_id)
         now = utc_now()
         incident = IncidentResponse(
             incident_id=uuid4(),
@@ -62,13 +122,27 @@ class InMemoryIncidentRepository:
             self._incidents[incident.incident_id] = incident
         return incident
 
-    def get_incident(self, incident_id: UUID) -> IncidentResponse | None:
+    def get_incident(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> IncidentResponse | None:
+        allowed_orgs = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         with self._lock:
-            return self._incidents.get(incident_id)
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.organization_id not in allowed_orgs:
+                return None
+            return incident
 
     def list_incidents(
         self,
         *,
+        user_id: UUID,
         organization_ids: list[UUID],
         service_name: str | None = None,
         status: str | None = None,
@@ -76,6 +150,10 @@ class InMemoryIncidentRepository:
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[IncidentListItem], int]:
+        if user_id is None:
+            raise AppError(403, "FORBIDDEN", "Verified user identity is required.")
+        for org_id in organization_ids:
+            self._require_org_member(user_id, org_id)
         allowed_orgs = set(organization_ids)
         with self._lock:
             rows = [
@@ -122,12 +200,15 @@ class InMemoryIncidentRepository:
         self,
         incident_id: UUID,
         *,
+        user_id: UUID,
+        organization_id: UUID,
         classified_severity: str,
         new_status: str | None = None,
     ) -> IncidentResponse | None:
+        self._require_org_member(user_id, organization_id)
         with self._lock:
             existing = self._incidents.get(incident_id)
-            if existing is None:
+            if existing is None or existing.organization_id != organization_id:
                 return None
             updated = existing.model_copy(
                 update={
@@ -139,10 +220,18 @@ class InMemoryIncidentRepository:
             self._incidents[incident_id] = updated
             return updated
 
-    def update_incident_status(self, incident_id: UUID, status: str) -> IncidentResponse | None:
+    def update_incident_status(
+        self,
+        incident_id: UUID,
+        status: str,
+        *,
+        user_id: UUID,
+        organization_id: UUID,
+    ) -> IncidentResponse | None:
+        self._require_org_member(user_id, organization_id)
         with self._lock:
             existing = self._incidents.get(incident_id)
-            if existing is None:
+            if existing is None or existing.organization_id != organization_id:
                 return None
             updated = existing.model_copy(
                 update={
@@ -153,33 +242,73 @@ class InMemoryIncidentRepository:
             self._incidents[incident_id] = updated
             return updated
 
-    def save_analysis(self, organization_id: UUID, analysis: AnalysisResponse) -> AnalysisResponse:
-        del organization_id
+    def save_analysis(
+        self,
+        organization_id: UUID,
+        analysis: AnalysisResponse,
+        *,
+        user_id: UUID,
+    ) -> AnalysisResponse:
+        self._require_org_member(user_id, organization_id)
         with self._lock:
+            incident = self._incidents.get(analysis.incident_id)
+            if incident is None or incident.organization_id != organization_id:
+                raise AppError(
+                    status_code=404,
+                    code="NOT_FOUND",
+                    message="Incident not found in target organization.",
+                )
             self._analyses[analysis.analysis_id] = analysis
+            self._analysis_orgs[analysis.analysis_id] = organization_id
             self._analyses_by_incident.setdefault(analysis.incident_id, []).append(
                 analysis.analysis_id
             )
         return analysis
 
-    def get_latest_analysis(self, incident_id: UUID) -> AnalysisResponse | None:
+    def get_latest_analysis(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> AnalysisResponse | None:
+        allowed_orgs = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         with self._lock:
             ids = self._analyses_by_incident.get(incident_id, [])
             if not ids:
                 return None
+            fallback: AnalysisResponse | None = None
             for analysis_id in reversed(ids):
                 candidate = self._analyses.get(analysis_id)
-                if (
-                    candidate is not None
-                    and getattr(candidate.analysis_status, "value", candidate.analysis_status)
-                    != "failed"
-                ):
+                cand_org = self._analysis_orgs.get(analysis_id)
+                if candidate is None or cand_org not in allowed_orgs:
+                    continue
+                if fallback is None:
+                    fallback = candidate
+                if getattr(candidate.analysis_status, "value", candidate.analysis_status) != "failed":
                     return candidate
-            return self._analyses.get(ids[-1])
+            return fallback
 
-    def get_analysis(self, analysis_id: UUID) -> AnalysisResponse | None:
+    def get_analysis(
+        self,
+        analysis_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> AnalysisResponse | None:
+        allowed_orgs = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         with self._lock:
-            return self._analyses.get(analysis_id)
+            candidate = self._analyses.get(analysis_id)
+            cand_org = self._analysis_orgs.get(analysis_id)
+            if candidate is None or cand_org not in allowed_orgs:
+                return None
+            return candidate
 
     def save_feedback(
         self,
@@ -190,27 +319,83 @@ class InMemoryIncidentRepository:
         payload: FeedbackCreateRequest,
         retained_in_memory: bool,
     ) -> FeedbackRecordItem:
-        del user_id
-        record = FeedbackRecordItem(
-            feedback_id=uuid4(),
-            analysis_id=payload.analysis_id,
-            outcome=payload.outcome,
-            confirmed_root_cause=payload.confirmed_root_cause,
-            successful_fix=payload.successful_fix,
-            failed_fixes=list(payload.failed_fixes),
-            recommendation_helpful=payload.recommendation_helpful,
-            engineer_notes=payload.engineer_notes,
-            retained_in_memory=retained_in_memory,
-            created_at=utc_now(),
-        )
+        self._require_org_member(user_id, organization_id)
         with self._lock:
-            self._feedback_by_incident.setdefault(incident_id, []).append(record)
-            self._feedback_by_org.setdefault(organization_id, []).append(record)
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.organization_id != organization_id:
+                raise AppError(
+                    status_code=404,
+                    code="NOT_FOUND",
+                    message="Incident not found in target organization.",
+                )
+            if payload.analysis_id is not None:
+                analysis = self._analyses.get(payload.analysis_id)
+                analysis_org = self._analysis_orgs.get(payload.analysis_id)
+                if (
+                    analysis is None
+                    or analysis.incident_id != incident_id
+                    or analysis_org != organization_id
+                ):
+                    raise AppError(
+                        status_code=404,
+                        code="NOT_FOUND",
+                        message="Referenced analysis was not found for this incident.",
+                    )
+            record = FeedbackRecordItem(
+                feedback_id=uuid4(),
+                analysis_id=payload.analysis_id,
+                outcome=payload.outcome,
+                confirmed_root_cause=payload.confirmed_root_cause,
+                successful_fix=payload.successful_fix,
+                failed_fixes=list(payload.failed_fixes),
+                recommendation_helpful=payload.recommendation_helpful,
+                engineer_notes=payload.engineer_notes,
+                retained_in_memory=retained_in_memory,
+                created_at=utc_now(),
+            )
+            self._feedback_by_id[record.feedback_id] = record
+            self._feedback_orgs[record.feedback_id] = organization_id
+            self._feedback_incidents[record.feedback_id] = incident_id
+            self._feedback_by_incident.setdefault(incident_id, []).append(record.feedback_id)
+            self._feedback_by_org.setdefault(organization_id, []).append(record.feedback_id)
         return record
 
-    def list_feedback_for_incident(self, incident_id: UUID) -> list[FeedbackRecordItem]:
+    def mark_feedback_memory_retained(
+        self,
+        feedback_id: UUID,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+    ) -> FeedbackRecordItem | None:
+        self._require_org_member(user_id, organization_id)
         with self._lock:
-            return list(self._feedback_by_incident.get(incident_id, []))
+            existing = self._feedback_by_id.get(feedback_id)
+            if existing is None or self._feedback_orgs.get(feedback_id) != organization_id:
+                return None
+            updated = existing.model_copy(update={"retained_in_memory": True})
+            self._feedback_by_id[feedback_id] = updated
+            return updated
+
+    def list_feedback_for_incident(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> list[FeedbackRecordItem]:
+        allowed_orgs = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        with self._lock:
+            results: list[FeedbackRecordItem] = []
+            for fb_id in self._feedback_by_incident.get(incident_id, []):
+                fb = self._feedback_by_id.get(fb_id)
+                fb_org = self._feedback_orgs.get(fb_id)
+                if fb is None or fb_org not in allowed_orgs:
+                    continue
+                results.append(fb)
+            return results
 
     def save_memory_reference(
         self,
@@ -222,28 +407,251 @@ class InMemoryIncidentRepository:
         hindsight_document_id: str | None,
         verified: bool,
         summary: str | None,
+        user_id: UUID,
         feedback_id: UUID | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> MemoryReferenceItem:
-        del bank_id, feedback_id, metadata
-        item = MemoryReferenceItem(
-            memory_reference_id=uuid4(),
-            operation=MemoryOperation(operation),
-            hindsight_document_id=hindsight_document_id,
-            verified=verified,
-            summary=summary,
-            created_at=utc_now(),
-        )
+        del bank_id, metadata
+        self._require_org_member(user_id, organization_id)
         with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.organization_id != organization_id:
+                raise AppError(
+                    status_code=404,
+                    code="NOT_FOUND",
+                    message="Incident not found in target organization.",
+                )
+            if feedback_id is not None:
+                if (
+                    self._feedback_orgs.get(feedback_id) != organization_id
+                    or self._feedback_incidents.get(feedback_id) != incident_id
+                ):
+                    raise AppError(
+                        status_code=404,
+                        code="NOT_FOUND",
+                        message="Feedback record not found in target incident/organization.",
+                    )
+            item = MemoryReferenceItem(
+                memory_reference_id=uuid4(),
+                feedback_id=feedback_id,
+                operation=MemoryOperation(operation),
+                hindsight_document_id=hindsight_document_id,
+                verified=verified,
+                summary=summary,
+                created_at=utc_now(),
+            )
             self._memory_refs_by_incident.setdefault(incident_id, []).append(item)
             self._memory_refs_by_org.setdefault(organization_id, []).append(item)
         return item
 
-    def list_memory_references(self, incident_id: UUID) -> list[MemoryReferenceItem]:
+    def list_memory_references(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> list[MemoryReferenceItem]:
+        allowed_orgs = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.organization_id not in allowed_orgs:
+                return []
             return list(self._memory_refs_by_incident.get(incident_id, []))
 
-    def get_metrics(self, organization_id: UUID) -> MetricsResponse:
+    def claim_feedback_retention_job(
+        self,
+        *,
+        organization_id: UUID,
+        incident_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        idempotency_key: str,
+        hindsight_document_id: str,
+        worker_id: str,
+        lease_seconds: int = 30,
+        now: datetime | None = None,
+    ) -> tuple[FeedbackRetentionJob, str | None]:
+        self._require_org_member(user_id, organization_id)
+        current_time = now or utc_now()
+        with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.organization_id != organization_id:
+                raise AppError(404, "NOT_FOUND", "Incident not found in target organization.")
+            if (
+                self._feedback_orgs.get(feedback_id) != organization_id
+                or self._feedback_incidents.get(feedback_id) != incident_id
+            ):
+                raise AppError(404, "NOT_FOUND", "Feedback record not found for incident.")
+
+            existing_id = self._retention_job_by_key.get(
+                (organization_id, idempotency_key)
+            ) or self._retention_job_by_feedback.get(feedback_id)
+            if existing_id is not None:
+                job = self._retention_jobs_by_id[existing_id]
+                if job.feedback_id != feedback_id:
+                    raise AppError(
+                        409,
+                        "CONFLICT",
+                        "Idempotency key belongs to a different feedback record.",
+                    )
+                if job.status == RetentionJobStatus.COMPLETED.value:
+                    return job, None
+                if (
+                    job.status == RetentionJobStatus.CLAIMED.value
+                    and job.lease_expires_at is not None
+                    and job.lease_expires_at > current_time
+                ):
+                    return job, None
+
+                claim_token = f"claim_{uuid4().hex}"
+                updated = job.model_copy(
+                    update={
+                        "status": RetentionJobStatus.CLAIMED.value,
+                        "claim_token": claim_token,
+                        "claimed_by_worker": worker_id,
+                        "lease_expires_at": current_time + timedelta(seconds=lease_seconds),
+                        "attempt_count": job.attempt_count + 1,
+                        "updated_at": current_time,
+                    }
+                )
+                self._retention_jobs_by_id[updated.job_id] = updated
+                return updated, claim_token
+
+            claim_token = f"claim_{uuid4().hex}"
+            created = FeedbackRetentionJob(
+                job_id=uuid4(),
+                organization_id=organization_id,
+                incident_id=incident_id,
+                feedback_id=feedback_id,
+                idempotency_key=idempotency_key,
+                hindsight_document_id=hindsight_document_id,
+                status=RetentionJobStatus.CLAIMED,
+                claim_token=claim_token,
+                claimed_by_worker=worker_id,
+                lease_expires_at=current_time + timedelta(seconds=lease_seconds),
+                attempt_count=1,
+                last_error=None,
+                memory_reference_id=None,
+                created_at=current_time,
+                updated_at=current_time,
+            )
+            self._retention_jobs_by_id[created.job_id] = created
+            self._retention_job_by_key[(organization_id, idempotency_key)] = created.job_id
+            self._retention_job_by_feedback[feedback_id] = created.job_id
+            return created, claim_token
+
+    def complete_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        hindsight_document_id: str,
+        memory_reference_id: str | None,
+        now: datetime | None = None,
+    ) -> FeedbackRetentionJob:
+        self._require_org_member(user_id, organization_id)
+        current_time = now or utc_now()
+        with self._lock:
+            job = self._retention_jobs_by_id.get(job_id)
+            if (
+                job is None
+                or job.organization_id != organization_id
+                or job.feedback_id != feedback_id
+            ):
+                raise AppError(404, "NOT_FOUND", "Retention job not found.")
+            if (
+                job.status != RetentionJobStatus.CLAIMED.value
+                or job.claim_token != claim_token
+                or job.lease_expires_at is None
+                or job.lease_expires_at <= current_time
+            ):
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job lease expired or was claimed by another worker.",
+                )
+
+            updated = job.model_copy(
+                update={
+                    "status": RetentionJobStatus.COMPLETED.value,
+                    "claim_token": None,
+                    "lease_expires_at": None,
+                    "hindsight_document_id": hindsight_document_id,
+                    "memory_reference_id": memory_reference_id,
+                    "last_error": None,
+                    "updated_at": current_time,
+                }
+            )
+            self._retention_jobs_by_id[job_id] = updated
+            return updated
+
+    def fail_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        error_message: str,
+    ) -> FeedbackRetentionJob:
+        self._require_org_member(user_id, organization_id)
+        with self._lock:
+            job = self._retention_jobs_by_id.get(job_id)
+            if (
+                job is None
+                or job.organization_id != organization_id
+                or job.feedback_id != feedback_id
+            ):
+                raise AppError(404, "NOT_FOUND", "Retention job not found.")
+            if job.status != RetentionJobStatus.CLAIMED.value or job.claim_token != claim_token:
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job claim is no longer active.",
+                )
+            updated = job.model_copy(
+                update={
+                    "status": RetentionJobStatus.RETRY_PENDING.value,
+                    "claim_token": None,
+                    "lease_expires_at": None,
+                    "last_error": redact_secrets(error_message)[:500],
+                    "updated_at": utc_now(),
+                }
+            )
+            self._retention_jobs_by_id[job_id] = updated
+            return updated
+
+    def get_feedback_retention_job(
+        self,
+        *,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+    ) -> FeedbackRetentionJob | None:
+        self._require_org_member(user_id, organization_id)
+        with self._lock:
+            job_id = self._retention_job_by_feedback.get(feedback_id)
+            if job_id is None:
+                return None
+            job = self._retention_jobs_by_id.get(job_id)
+            if job is None or job.organization_id != organization_id:
+                return None
+            return job
+
+    def get_metrics(
+        self,
+        organization_id: UUID,
+        *,
+        user_id: UUID,
+    ) -> MetricsResponse:
+        self._require_org_member(user_id, organization_id)
         with self._lock:
             org_incidents = [
                 inc for inc in self._incidents.values() if inc.organization_id == organization_id
@@ -260,7 +668,7 @@ class InMemoryIncidentRepository:
                 Severity.LOW.value: 0,
             }
             for inc in org_incidents:
-                sev = inc.reported_severity or inc.classified_severity
+                sev = inc.classified_severity or inc.reported_severity
                 sev_val = getattr(sev, "value", sev) if sev is not None else None
                 if sev_val is not None and sev_val in counts:
                     counts[sev_val] += 1
@@ -272,7 +680,12 @@ class InMemoryIncidentRepository:
                 if getattr(ref.operation, "value", ref.operation) == MemoryOperation.RETAIN.value
                 and ref.verified
             )
-            org_feedback = self._feedback_by_org.get(organization_id, [])
+            org_feedback_ids = self._feedback_by_org.get(organization_id, [])
+            org_feedback = [
+                self._feedback_by_id[fb_id]
+                for fb_id in org_feedback_ids
+                if fb_id in self._feedback_by_id
+            ]
             helpful_count = sum(1 for fb in org_feedback if fb.recommendation_helpful is True)
 
             return MetricsResponse(

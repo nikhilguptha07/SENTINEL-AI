@@ -1,13 +1,14 @@
-"""Supabase PostgreSQL repository implementing ``IncidentRepository``."""
+"""Supabase PostgreSQL repository implementing ``IncidentRepository`` with strict tenant isolation."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from backend.app.core.config import Settings
 from backend.app.core.errors import AppError
+from backend.app.core.sanitization import redact_secrets
 from backend.app.schemas.analysis import (
     AnalysisResponse,
     EvidenceReference,
@@ -15,14 +16,31 @@ from backend.app.schemas.analysis import (
     RecommendedAction,
     RootCauseHypothesis,
 )
-from backend.app.schemas.common import IncidentStatus, MemoryOperation, Severity, utc_now
-from backend.app.schemas.feedback import FeedbackCreateRequest, FeedbackRecordItem
+from backend.app.schemas.common import (
+    IncidentStatus,
+    MemoryOperation,
+    OrgRole,
+    RetentionJobStatus,
+    Severity,
+    utc_now,
+)
+from backend.app.schemas.feedback import (
+    FeedbackCreateRequest,
+    FeedbackRecordItem,
+    FeedbackRetentionJob,
+)
 from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
 from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse, SeverityBreakdown
 
 
 class SupabaseIncidentRepository:
-    """Repository backed by Supabase PostgREST tables defined in ``database/migrations/``."""
+    """Repository backed by Supabase PostgREST tables defined in ``database/migrations/``.
+
+    Every operation requires a verified ``user_id`` and validates organization membership
+    server-side before executing reads or writes. Note: ``create_incident`` performs
+    membership validation and INSERT as separate PostgREST HTTP requests until the
+    proposed atomic ``auth.uid()`` RPC is approved and added by the database owner.
+    """
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self._settings = settings
@@ -31,17 +49,71 @@ class SupabaseIncidentRepository:
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
-        key = self._settings.supabase_service_role_key or self._settings.supabase_anon_key
-        if not self._settings.supabase_url or not key:
+        url = (self._settings.supabase_url or "").strip()
+        service_key = (self._settings.supabase_service_role_key or "").strip()
+        if (
+            not url
+            or "your-project-ref" in url
+            or not service_key
+            or "your_supabase_service_role_key" in service_key
+        ):
             raise AppError(
                 status_code=503,
                 code="DATABASE_NOT_CONFIGURED",
-                message="Supabase database credentials are not configured.",
+                message=(
+                    "Supabase backend persistence requires SUPABASE_URL and "
+                    "SUPABASE_SERVICE_ROLE_KEY."
+                ),
             )
         from supabase import create_client
 
-        self._client = create_client(self._settings.supabase_url, key)
+        self._client = create_client(url, service_key)
         return self._client
+
+    def _require_org_member(self, user_id: UUID | None, organization_id: UUID) -> None:
+        if user_id is None or not self.is_org_member(user_id, organization_id):
+            raise AppError(
+                status_code=403,
+                code="FORBIDDEN",
+                message="You do not have access to this organization.",
+            )
+
+    def _resolve_authorized_org_ids(
+        self,
+        *,
+        user_id: UUID | None,
+        organization_id: UUID | None,
+    ) -> list[str]:
+        """Require verified user identity; organization_id alone never authorizes access."""
+        if user_id is None:
+            raise AppError(
+                status_code=403,
+                code="FORBIDDEN",
+                message="Verified user identity is required for database operations.",
+            )
+        if organization_id is not None:
+            self._require_org_member(user_id, organization_id)
+            return [str(organization_id)]
+        return [str(org_id) for org_id in self.get_user_organization_ids(user_id)]
+
+    def _assert_incident_in_org(
+        self,
+        incident_id: UUID,
+        organization_id: UUID,
+        *,
+        user_id: UUID,
+    ) -> None:
+        incident = self.get_incident(
+            incident_id,
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        if incident is None:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message="Incident not found in target organization.",
+            )
 
     @staticmethod
     def _incident_from_row(row: dict[str, Any]) -> IncidentResponse:
@@ -107,24 +179,57 @@ class SupabaseIncidentRepository:
             created_at=row["created_at"],
         )
 
+    @staticmethod
+    def _retention_job_from_row(row: dict[str, Any]) -> FeedbackRetentionJob:
+        return FeedbackRetentionJob(
+            job_id=UUID(str(row["id"])),
+            organization_id=UUID(str(row["organization_id"])),
+            incident_id=UUID(str(row["incident_id"])),
+            feedback_id=UUID(str(row["feedback_id"])),
+            idempotency_key=str(row["idempotency_key"]),
+            hindsight_document_id=str(row["hindsight_document_id"]),
+            status=row["status"],
+            claim_token=row.get("claim_token"),
+            claimed_by_worker=row.get("claimed_by_worker"),
+            lease_expires_at=row.get("lease_expires_at"),
+            attempt_count=int(row.get("attempt_count", 0)),
+            last_error=row.get("last_error"),
+            memory_reference_id=row.get("memory_reference_id"),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
     def is_org_member(self, user_id: UUID, organization_id: UUID) -> bool:
+        return self.get_org_member_role(user_id, organization_id) is not None
+
+    def get_org_member_role(self, user_id: UUID, organization_id: UUID) -> str | None:
+        if user_id is None:
+            return None
         try:
             res = (
                 self._get_client()
                 .table("organization_members")
-                .select("id")
+                .select("role")
                 .eq("user_id", str(user_id))
                 .eq("organization_id", str(organization_id))
                 .limit(1)
                 .execute()
             )
-            return bool(res.data)
+            if not res.data:
+                return None
+            raw_role = res.data[0].get("role")
+            try:
+                return OrgRole(str(raw_role)).value
+            except ValueError:
+                return None
         except AppError:
             raise
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to verify organization membership.") from exc
 
     def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
+        if user_id is None:
+            raise AppError(403, "FORBIDDEN", "Verified user identity is required.")
         try:
             res = (
                 self._get_client()
@@ -140,6 +245,8 @@ class SupabaseIncidentRepository:
             raise AppError(503, "DATABASE_ERROR", "Failed to load user organizations.") from exc
 
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
+        """Verify membership and insert incident (two PostgREST requests, not atomic)."""
+        self._require_org_member(user_id, payload.organization_id)
         insert_payload: dict[str, Any] = {
             "organization_id": str(payload.organization_id),
             "created_by": str(user_id),
@@ -162,13 +269,26 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to persist incident.") from exc
 
-    def get_incident(self, incident_id: UUID) -> IncidentResponse | None:
+    def get_incident(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> IncidentResponse | None:
+        org_ids = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        if not org_ids:
+            return None
         try:
             res = (
                 self._get_client()
                 .table("incidents")
                 .select("*")
                 .eq("id", str(incident_id))
+                .in_("organization_id", org_ids)
                 .limit(1)
                 .execute()
             )
@@ -180,9 +300,26 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to retrieve incident.") from exc
 
+    @staticmethod
+    def _build_severity_or_filter(severity: str) -> str:
+        """Build PostgREST OR filter matching ``COALESCE(classified_severity, reported_severity, 'medium')``."""
+        if severity not in {"critical", "high", "medium", "low"}:
+            raise AppError(422, "VALIDATION_ERROR", "Invalid severity filter value.")
+        if severity == Severity.MEDIUM.value:
+            return (
+                "classified_severity.eq.medium,"
+                "and(classified_severity.is.null,reported_severity.eq.medium),"
+                "and(classified_severity.is.null,reported_severity.is.null)"
+            )
+        return (
+            f"classified_severity.eq.{severity},"
+            f"and(classified_severity.is.null,reported_severity.eq.{severity})"
+        )
+
     def list_incidents(
         self,
         *,
+        user_id: UUID,
         organization_ids: list[UUID],
         service_name: str | None = None,
         status: str | None = None,
@@ -190,6 +327,10 @@ class SupabaseIncidentRepository:
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[IncidentListItem], int]:
+        if user_id is None:
+            raise AppError(403, "FORBIDDEN", "Verified user identity is required.")
+        for org_id in organization_ids:
+            self._require_org_member(user_id, org_id)
         if not organization_ids:
             return [], 0
         try:
@@ -203,17 +344,17 @@ class SupabaseIncidentRepository:
                 query = query.eq("service_name", service_name)
             if status:
                 query = query.eq("status", status)
-            res = query.order("created_at", desc=True).execute()
-            rows = [self._incident_from_row(row) for row in (res.data or [])]
             if severity:
-                rows = [
-                    inc
-                    for inc in rows
-                    if str(inc.classified_severity or inc.reported_severity or Severity.MEDIUM.value)
-                    == severity
-                ]
-            total = len(rows)
-            sliced = rows[offset : offset + limit]
+                query = query.or_(self._build_severity_or_filter(severity))
+
+            res = (
+                query.order("created_at", desc=True)
+                .range(offset, offset + limit - 1)
+                .execute()
+            )
+            rows = [self._incident_from_row(row) for row in (res.data or [])]
+            res_count = getattr(res, "count", None)
+            total = int(res_count) if res_count is not None else len(rows)
             items = [
                 IncidentListItem(
                     incident_id=inc.incident_id,
@@ -225,7 +366,7 @@ class SupabaseIncidentRepository:
                     created_at=inc.created_at,
                     updated_at=inc.updated_at,
                 )
-                for inc in sliced
+                for inc in rows
             ]
             return items, total
         except AppError:
@@ -237,9 +378,12 @@ class SupabaseIncidentRepository:
         self,
         incident_id: UUID,
         *,
+        user_id: UUID,
+        organization_id: UUID,
         classified_severity: str,
         new_status: str | None = None,
     ) -> IncidentResponse | None:
+        self._require_org_member(user_id, organization_id)
         update_data: dict[str, Any] = {
             "classified_severity": classified_severity,
             "updated_at": utc_now().isoformat(),
@@ -252,6 +396,7 @@ class SupabaseIncidentRepository:
                 .table("incidents")
                 .update(update_data)
                 .eq("id", str(incident_id))
+                .eq("organization_id", str(organization_id))
                 .execute()
             )
             if not res.data:
@@ -262,13 +407,22 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to update incident severity.") from exc
 
-    def update_incident_status(self, incident_id: UUID, status: str) -> IncidentResponse | None:
+    def update_incident_status(
+        self,
+        incident_id: UUID,
+        status: str,
+        *,
+        user_id: UUID,
+        organization_id: UUID,
+    ) -> IncidentResponse | None:
+        self._require_org_member(user_id, organization_id)
         try:
             res = (
                 self._get_client()
                 .table("incidents")
                 .update({"status": status, "updated_at": utc_now().isoformat()})
                 .eq("id", str(incident_id))
+                .eq("organization_id", str(organization_id))
                 .execute()
             )
             if not res.data:
@@ -279,7 +433,19 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to update incident status.") from exc
 
-    def save_analysis(self, organization_id: UUID, analysis: AnalysisResponse) -> AnalysisResponse:
+    def save_analysis(
+        self,
+        organization_id: UUID,
+        analysis: AnalysisResponse,
+        *,
+        user_id: UUID,
+    ) -> AnalysisResponse:
+        self._require_org_member(user_id, organization_id)
+        self._assert_incident_in_org(
+            analysis.incident_id,
+            organization_id,
+            user_id=user_id,
+        )
         row_payload = {
             "id": str(analysis.analysis_id),
             "incident_id": str(analysis.incident_id),
@@ -316,13 +482,26 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to persist incident analysis.") from exc
 
-    def get_latest_analysis(self, incident_id: UUID) -> AnalysisResponse | None:
+    def get_latest_analysis(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> AnalysisResponse | None:
+        org_ids = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        if not org_ids:
+            return None
         try:
             non_failed_res = (
                 self._get_client()
                 .table("incident_analyses")
                 .select("*")
                 .eq("incident_id", str(incident_id))
+                .in_("organization_id", org_ids)
                 .neq("analysis_status", "failed")
                 .order("created_at", desc=True)
                 .limit(1)
@@ -336,6 +515,7 @@ class SupabaseIncidentRepository:
                 .table("incident_analyses")
                 .select("*")
                 .eq("incident_id", str(incident_id))
+                .in_("organization_id", org_ids)
                 .order("created_at", desc=True)
                 .limit(1)
                 .execute()
@@ -348,13 +528,26 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to retrieve incident analysis.") from exc
 
-    def get_analysis(self, analysis_id: UUID) -> AnalysisResponse | None:
+    def get_analysis(
+        self,
+        analysis_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> AnalysisResponse | None:
+        org_ids = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        if not org_ids:
+            return None
         try:
             res = (
                 self._get_client()
                 .table("incident_analyses")
                 .select("*")
                 .eq("id", str(analysis_id))
+                .in_("organization_id", org_ids)
                 .limit(1)
                 .execute()
             )
@@ -375,6 +568,20 @@ class SupabaseIncidentRepository:
         payload: FeedbackCreateRequest,
         retained_in_memory: bool,
     ) -> FeedbackRecordItem:
+        self._require_org_member(user_id, organization_id)
+        self._assert_incident_in_org(incident_id, organization_id, user_id=user_id)
+        if payload.analysis_id is not None:
+            linked = self.get_analysis(
+                payload.analysis_id,
+                user_id=user_id,
+                organization_id=organization_id,
+            )
+            if linked is None or linked.incident_id != incident_id:
+                raise AppError(
+                    status_code=404,
+                    code="NOT_FOUND",
+                    message="Referenced analysis was not found for this incident.",
+                )
         row_payload = {
             "incident_id": str(incident_id),
             "analysis_id": str(payload.analysis_id) if payload.analysis_id else None,
@@ -398,13 +605,55 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to save engineer feedback.") from exc
 
-    def list_feedback_for_incident(self, incident_id: UUID) -> list[FeedbackRecordItem]:
+    def mark_feedback_memory_retained(
+        self,
+        feedback_id: UUID,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+    ) -> FeedbackRecordItem | None:
+        self._require_org_member(user_id, organization_id)
+        try:
+            res = (
+                self._get_client()
+                .table("incident_feedback")
+                .update({"retained_in_memory": True})
+                .eq("id", str(feedback_id))
+                .eq("organization_id", str(organization_id))
+                .execute()
+            )
+            if not res.data:
+                return None
+            return self._feedback_from_row(res.data[0])
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                503,
+                "DATABASE_ERROR",
+                "Failed to reconcile feedback memory retention status.",
+            ) from exc
+
+    def list_feedback_for_incident(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> list[FeedbackRecordItem]:
+        org_ids = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        if not org_ids:
+            return []
         try:
             res = (
                 self._get_client()
                 .table("incident_feedback")
                 .select("*")
                 .eq("incident_id", str(incident_id))
+                .in_("organization_id", org_ids)
                 .order("created_at", desc=False)
                 .execute()
             )
@@ -424,9 +673,29 @@ class SupabaseIncidentRepository:
         hindsight_document_id: str | None,
         verified: bool,
         summary: str | None,
+        user_id: UUID,
         feedback_id: UUID | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> MemoryReferenceItem:
+        self._require_org_member(user_id, organization_id)
+        self._assert_incident_in_org(incident_id, organization_id, user_id=user_id)
+        if feedback_id is not None:
+            fb_res = (
+                self._get_client()
+                .table("incident_feedback")
+                .select("id")
+                .eq("id", str(feedback_id))
+                .eq("incident_id", str(incident_id))
+                .eq("organization_id", str(organization_id))
+                .limit(1)
+                .execute()
+            )
+            if not fb_res.data:
+                raise AppError(
+                    status_code=404,
+                    code="NOT_FOUND",
+                    message="Feedback record not found in target incident/organization.",
+                )
         row_payload = {
             "organization_id": str(organization_id),
             "incident_id": str(incident_id),
@@ -445,6 +714,7 @@ class SupabaseIncidentRepository:
             row = res.data[0]
             return MemoryReferenceItem(
                 memory_reference_id=UUID(str(row["id"])),
+                feedback_id=UUID(str(row["feedback_id"])) if row.get("feedback_id") else None,
                 operation=MemoryOperation(row["operation"]),
                 hindsight_document_id=row.get("hindsight_document_id"),
                 verified=bool(row.get("verified", False)),
@@ -456,19 +726,33 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to save memory reference.") from exc
 
-    def list_memory_references(self, incident_id: UUID) -> list[MemoryReferenceItem]:
+    def list_memory_references(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> list[MemoryReferenceItem]:
+        org_ids = self._resolve_authorized_org_ids(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        if not org_ids:
+            return []
         try:
             res = (
                 self._get_client()
                 .table("memory_references")
                 .select("*")
                 .eq("incident_id", str(incident_id))
+                .in_("organization_id", org_ids)
                 .order("created_at", desc=False)
                 .execute()
             )
             return [
                 MemoryReferenceItem(
                     memory_reference_id=UUID(str(row["id"])),
+                    feedback_id=UUID(str(row["feedback_id"])) if row.get("feedback_id") else None,
                     operation=MemoryOperation(row["operation"]),
                     hindsight_document_id=row.get("hindsight_document_id"),
                     verified=bool(row.get("verified", False)),
@@ -482,7 +766,266 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             raise AppError(503, "DATABASE_ERROR", "Failed to list memory references.") from exc
 
-    def get_metrics(self, organization_id: UUID) -> MetricsResponse:
+    def claim_feedback_retention_job(
+        self,
+        *,
+        organization_id: UUID,
+        incident_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        idempotency_key: str,
+        hindsight_document_id: str,
+        worker_id: str,
+        lease_seconds: int = 30,
+        now: datetime | None = None,
+    ) -> tuple[FeedbackRetentionJob, str | None]:
+        """Claim or create a retention job in ``feedback_retention_jobs`` using CAS fencing."""
+        self._require_org_member(user_id, organization_id)
+        self._assert_incident_in_org(incident_id, organization_id, user_id=user_id)
+        current_time = now or utc_now()
+        lease_until = (current_time + timedelta(seconds=lease_seconds)).isoformat()
+        now_iso = current_time.isoformat()
+        client = self._get_client()
+
+        try:
+            fb_res = (
+                client.table("incident_feedback")
+                .select("id")
+                .eq("id", str(feedback_id))
+                .eq("incident_id", str(incident_id))
+                .eq("organization_id", str(organization_id))
+                .limit(1)
+                .execute()
+            )
+            if not fb_res.data:
+                raise AppError(404, "NOT_FOUND", "Feedback record not found for incident.")
+
+            existing_res = (
+                client.table("feedback_retention_jobs")
+                .select("*")
+                .eq("organization_id", str(organization_id))
+                .eq("idempotency_key", idempotency_key)
+                .limit(1)
+                .execute()
+            )
+            if existing_res.data:
+                job = self._retention_job_from_row(existing_res.data[0])
+                if job.feedback_id != feedback_id:
+                    raise AppError(409, "CONFLICT", "Idempotency key belongs to a different feedback.")
+                if job.status == RetentionJobStatus.COMPLETED.value:
+                    return job, None
+                if (
+                    job.status == RetentionJobStatus.CLAIMED.value
+                    and job.lease_expires_at is not None
+                    and job.lease_expires_at > current_time
+                ):
+                    return job, None
+
+                claim_token = f"claim_{uuid4().hex}"
+                cas_query = (
+                    client.table("feedback_retention_jobs")
+                    .update(
+                        {
+                            "status": RetentionJobStatus.CLAIMED.value,
+                            "claim_token": claim_token,
+                            "claimed_by_worker": worker_id,
+                            "lease_expires_at": lease_until,
+                            "attempt_count": job.attempt_count + 1,
+                            "updated_at": now_iso,
+                        }
+                    )
+                    .eq("id", str(job.job_id))
+                    .eq("organization_id", str(organization_id))
+                    .eq("status", str(job.status))
+                )
+                if job.claim_token is not None:
+                    cas_query = cas_query.eq("claim_token", job.claim_token)
+                updated_res = cas_query.execute()
+                if not updated_res.data:
+                    return job, None
+                return self._retention_job_from_row(updated_res.data[0]), claim_token
+
+            claim_token = f"claim_{uuid4().hex}"
+            insert_res = (
+                client.table("feedback_retention_jobs")
+                .insert(
+                    {
+                        "organization_id": str(organization_id),
+                        "incident_id": str(incident_id),
+                        "feedback_id": str(feedback_id),
+                        "idempotency_key": idempotency_key,
+                        "hindsight_document_id": hindsight_document_id,
+                        "status": RetentionJobStatus.CLAIMED.value,
+                        "claim_token": claim_token,
+                        "claimed_by_worker": worker_id,
+                        "lease_expires_at": lease_until,
+                        "attempt_count": 1,
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                )
+                .execute()
+            )
+            if not insert_res.data:
+                raise AppError(503, "DATABASE_ERROR", "Retention job insert returned no record.")
+            return self._retention_job_from_row(insert_res.data[0]), claim_token
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                503,
+                "DATABASE_ERROR",
+                "Failed to claim feedback retention job.",
+            ) from exc
+
+    def complete_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        hindsight_document_id: str,
+        memory_reference_id: str | None,
+        now: datetime | None = None,
+    ) -> FeedbackRetentionJob:
+        self._require_org_member(user_id, organization_id)
+        current_time = now or utc_now()
+        try:
+            existing_res = (
+                self._get_client()
+                .table("feedback_retention_jobs")
+                .select("*")
+                .eq("id", str(job_id))
+                .eq("organization_id", str(organization_id))
+                .eq("feedback_id", str(feedback_id))
+                .limit(1)
+                .execute()
+            )
+            if not existing_res.data:
+                raise AppError(404, "NOT_FOUND", "Retention job not found.")
+            job = self._retention_job_from_row(existing_res.data[0])
+            if (
+                job.status != RetentionJobStatus.CLAIMED.value
+                or job.claim_token != claim_token
+                or job.lease_expires_at is None
+                or job.lease_expires_at <= current_time
+            ):
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job lease expired or was claimed by another worker.",
+                )
+
+            res = (
+                self._get_client()
+                .table("feedback_retention_jobs")
+                .update(
+                    {
+                        "status": RetentionJobStatus.COMPLETED.value,
+                        "claim_token": None,
+                        "lease_expires_at": None,
+                        "hindsight_document_id": hindsight_document_id,
+                        "memory_reference_id": memory_reference_id,
+                        "last_error": None,
+                        "updated_at": current_time.isoformat(),
+                    }
+                )
+                .eq("id", str(job_id))
+                .eq("organization_id", str(organization_id))
+                .eq("status", RetentionJobStatus.CLAIMED.value)
+                .eq("claim_token", claim_token)
+                .execute()
+            )
+            if not res.data:
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job lease expired or was claimed by another worker.",
+                )
+            return self._retention_job_from_row(res.data[0])
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(503, "DATABASE_ERROR", "Failed to complete retention job.") from exc
+
+    def fail_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        error_message: str,
+    ) -> FeedbackRetentionJob:
+        self._require_org_member(user_id, organization_id)
+        try:
+            res = (
+                self._get_client()
+                .table("feedback_retention_jobs")
+                .update(
+                    {
+                        "status": RetentionJobStatus.RETRY_PENDING.value,
+                        "claim_token": None,
+                        "lease_expires_at": None,
+                        "last_error": redact_secrets(error_message)[:500],
+                        "updated_at": utc_now().isoformat(),
+                    }
+                )
+                .eq("id", str(job_id))
+                .eq("organization_id", str(organization_id))
+                .eq("feedback_id", str(feedback_id))
+                .eq("status", RetentionJobStatus.CLAIMED.value)
+                .eq("claim_token", claim_token)
+                .execute()
+            )
+            if not res.data:
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job claim is no longer active.",
+                )
+            return self._retention_job_from_row(res.data[0])
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(503, "DATABASE_ERROR", "Failed to record retryable job failure.") from exc
+
+    def get_feedback_retention_job(
+        self,
+        *,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+    ) -> FeedbackRetentionJob | None:
+        self._require_org_member(user_id, organization_id)
+        try:
+            res = (
+                self._get_client()
+                .table("feedback_retention_jobs")
+                .select("*")
+                .eq("organization_id", str(organization_id))
+                .eq("feedback_id", str(feedback_id))
+                .limit(1)
+                .execute()
+            )
+            if not res.data:
+                return None
+            return self._retention_job_from_row(res.data[0])
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(503, "DATABASE_ERROR", "Failed to load feedback retention job.") from exc
+
+    def get_metrics(
+        self,
+        organization_id: UUID,
+        *,
+        user_id: UUID,
+    ) -> MetricsResponse:
+        self._require_org_member(user_id, organization_id)
         try:
             client = self._get_client()
             inc_res = (
@@ -495,7 +1038,7 @@ class SupabaseIncidentRepository:
             resolved_count = sum(1 for row in incidents if row.get("status") == "resolved")
             counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
             for row in incidents:
-                sev = row.get("reported_severity") or row.get("classified_severity")
+                sev = row.get("classified_severity") or row.get("reported_severity")
                 if sev in counts:
                     counts[sev] += 1
 

@@ -125,5 +125,6 @@ def test_full_incident_lifecycle_compare_memories_and_metrics(
     assert metrics["verified_memories_retained"] == 1
     assert metrics["helpful_feedback_count"] == 1
     assert metrics["total_feedback_count"] == 1
-    assert metrics["severity_breakdown"]["critical"] == 1
-    assert metrics["severity_breakdown"]["high"] == 1
+    # Incident A was classified as "high" (overriding reported "critical"); Incident B was reported "high".
+    assert metrics["severity_breakdown"]["critical"] == 0
+    assert metrics["severity_breakdown"]["high"] == 2
