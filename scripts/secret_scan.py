@@ -29,12 +29,19 @@ ALLOWED_ENV_EXAMPLE_FILES = {
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Groq API Key", re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b")),
     ("Hindsight API Key", re.compile(r"\bhsk_[A-Za-z0-9_-]{16,}\b")),
+    ("Supabase Secret Key", re.compile(r"\bsb_secret_[A-Za-z0-9_-]{16,}\b")),
     ("GitHub Classic PAT", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
     ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("Private Key Header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("JWT Token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
 ]
+
+FORBIDDEN_FRONTEND_KEYS = (
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "GROQ_API_KEY",
+    "HINDSIGHT_API_KEY",
+)
 
 
 def scan_repository(root: Path = REPO_ROOT) -> list[str]:
@@ -62,6 +69,20 @@ def scan_repository(root: Path = REPO_ROOT) -> list[str]:
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(content):
                 findings.append(f"Potential {label} detected in {rel} (redacted)")
+
+        if rel.startswith(("frontend/src/", "frontend/public/")) or rel in {
+            "frontend/index.html",
+            "frontend/.env.example",
+        }:
+            lines_to_check = (
+                [ln for ln in content.splitlines() if not ln.lstrip().startswith("#")]
+                if rel == "frontend/.env.example"
+                else content.splitlines()
+            )
+            cleaned = "\n".join(lines_to_check)
+            for key_name in FORBIDDEN_FRONTEND_KEYS:
+                if key_name in cleaned:
+                    findings.append(f"Forbidden privileged key '{key_name}' referenced in frontend file {rel}")
     return findings
 
 
