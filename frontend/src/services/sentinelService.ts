@@ -1,0 +1,143 @@
+import {
+  HttpSentinelApiClient,
+  type ListIncidentsParams,
+  type SentinelApiClient,
+  SentinelApiError,
+} from "@/services/apiClient";
+import { MockSentinelApiClient } from "@/services/mockApiAdapter";
+import type {
+  AdapterMode,
+  AnalyzeIncidentRequest,
+  CreateIncidentRequest,
+  DataSourceOrigin,
+  DemoCompareRequest,
+  DemoCompareResponse,
+  HealthResponse,
+  Incident,
+  IncidentAnalysisResponse,
+  IncidentDetailResponse,
+  IncidentListResponse,
+  IncidentMemoriesResponse,
+  OperationalMetricsResponse,
+  SubmitFeedbackRequest,
+  SubmitFeedbackResponse,
+} from "@/types/api";
+
+export interface ServiceCallResult<T> {
+  data: T;
+  origin: DataSourceOrigin;
+  fallbackWarning: string | null;
+}
+
+/**
+ * Coordinates switching cleanly between the live FastAPI backend and the mock API adapter.
+ * In `auto` mode, probes the live backend first and falls back to the mock adapter only if
+ * the backend is unreachable or returns a 404/501 stub error while Venky implements endpoints.
+ */
+export class SentinelService {
+  private readonly liveClient: HttpSentinelApiClient;
+  readonly mockClient: MockSentinelApiClient;
+  private mode: AdapterMode;
+
+  constructor(
+    baseUrl: string,
+    getAccessToken: () => string | null,
+    initialMode: AdapterMode = "auto",
+  ) {
+    this.liveClient = new HttpSentinelApiClient(baseUrl, getAccessToken);
+    this.mockClient = new MockSentinelApiClient();
+    this.mode = initialMode;
+  }
+
+  getMode(): AdapterMode {
+    return this.mode;
+  }
+
+  setMode(mode: AdapterMode): void {
+    this.mode = mode;
+  }
+
+  private shouldFallback(error: unknown): boolean {
+    if (this.mode !== "auto") return false;
+    if (!(error instanceof SentinelApiError)) return true;
+    // Network unreachable, timeout, or unimplemented backend endpoint while backend is in progress.
+    return error.status === 0 || error.status === 404 || error.status === 501 || error.status >= 502;
+  }
+
+  private async execute<T>(
+    operation: (client: SentinelApiClient) => Promise<T>,
+  ): Promise<ServiceCallResult<T>> {
+    if (this.mode === "mock") {
+      return {
+        data: await operation(this.mockClient),
+        origin: "mock_adapter",
+        fallbackWarning: null,
+      };
+    }
+
+    try {
+      const data = await operation(this.liveClient);
+      return {
+        data,
+        origin: "live_backend",
+        fallbackWarning: null,
+      };
+    } catch (error) {
+      if (this.shouldFallback(error)) {
+        const data = await operation(this.mockClient);
+        return {
+          data,
+          origin: "mock_adapter",
+          fallbackWarning:
+            "Backend API endpoint unavailable — displaying labeled Mock Demo Adapter data.",
+        };
+      }
+      throw error;
+    }
+  }
+
+  getHealth(): Promise<ServiceCallResult<HealthResponse>> {
+    return this.execute((c) => c.getHealth());
+  }
+
+  listIncidents(params?: ListIncidentsParams): Promise<ServiceCallResult<IncidentListResponse>> {
+    return this.execute((c) => c.listIncidents(params));
+  }
+
+  getIncidentDetail(incidentId: string): Promise<ServiceCallResult<IncidentDetailResponse>> {
+    return this.execute((c) => c.getIncidentDetail(incidentId));
+  }
+
+  createIncident(payload: CreateIncidentRequest): Promise<ServiceCallResult<Incident>> {
+    return this.execute((c) => c.createIncident(payload));
+  }
+
+  analyzeIncident(
+    incidentId: string,
+    payload: AnalyzeIncidentRequest,
+  ): Promise<ServiceCallResult<IncidentAnalysisResponse>> {
+    return this.execute((c) => c.analyzeIncident(incidentId, payload));
+  }
+
+  submitFeedback(
+    incidentId: string,
+    payload: SubmitFeedbackRequest,
+  ): Promise<ServiceCallResult<SubmitFeedbackResponse>> {
+    return this.execute((c) => c.submitFeedback(incidentId, payload));
+  }
+
+  getIncidentMemories(
+    incidentId: string,
+    refresh?: boolean,
+  ): Promise<ServiceCallResult<IncidentMemoriesResponse>> {
+    return this.execute((c) => c.getIncidentMemories(incidentId, refresh));
+  }
+
+  compareDemo(payload: DemoCompareRequest): Promise<ServiceCallResult<DemoCompareResponse>> {
+    return this.execute((c) => c.compareDemo(payload));
+  }
+
+  getMetrics(organizationId?: string): Promise<ServiceCallResult<OperationalMetricsResponse>> {
+    return this.execute((c) => c.getMetrics(organizationId));
+  }
+}
