@@ -1,0 +1,39 @@
+{
+  "scenario": "payment_service_pool_exhaustion_demo",
+  "description": "Synthetic Incident A (verified resolution retained) followed by Incident B (later session memory ON vs OFF comparison).",
+  "incident_a": {
+    "title": "Payment service returning HTTP 503 during peak checkout",
+    "service_name": "payment-service",
+    "environment": "production",
+    "description": "Checkout API calls started failing with 503 Service Unavailable 15 minutes after promotional traffic surge.",
+    "error_logs": "2026-12-10T10:14:22Z ERROR [checkout-worker-4] HikariPool-1 - Connection is not available, request timed out after 30000ms.\n2026-12-10T10:14:23Z WARN  [http-nio-8080] POST /api/payments/charge -> 503 Service Unavailable (active=10, idle=0, waiting=47)",
+    "reported_severity": "critical",
+    "metadata": {
+      "region": "ap-south-1",
+      "release": "v2.12.0",
+      "endpoint": "/api/payments/charge"
+    },
+    "verified_feedback": {
+      "outcome": "resolved",
+      "confirmed_root_cause": "PostgreSQL connection pool exhaustion caused by an unclosed DB session in the payment retry fallback handler.",
+      "successful_fix": "Wrapped retry query in explicit context manager to release connections and raised Hikari maximumPoolSize from 10 to 25.",
+      "failed_fixes": [
+        "Restarting payment-service pods temporarily cleared waiting threads for 4 minutes before pool exhaustion recurred."
+      ],
+      "engineer_notes": "Verified under load test; zero 503 responses after deploying fix v2.12.1."
+    }
+  },
+  "incident_b": {
+    "title": "Checkout requests timing out with HTTP 503 after v2.14.3 deploy",
+    "service_name": "payment-service",
+    "environment": "production",
+    "description": "Post-deployment traffic sees intermittent HTTP 503 responses on payment capture with rising DB wait queue.",
+    "error_logs": "2026-12-16T05:21:10Z ERROR [payment-api-2] HikariPool-1 - Connection is not available, request timed out after 30000ms.\n2026-12-16T05:21:11Z ERROR [payment-api-2] Upstream checkout handler aborted with HTTP 503 (waiting_threads=38)",
+    "reported_severity": "high",
+    "metadata": {
+      "region": "ap-south-1",
+      "release": "v2.14.3",
+      "endpoint": "/api/payments/capture"
+    }
+  }
+}

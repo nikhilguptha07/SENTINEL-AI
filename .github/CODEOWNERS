@@ -1,0 +1,27 @@
+# SENTINEL AI Code Owners
+# Last matching pattern takes precedence on GitHub.
+# Directory ownership is paired with PR review by @nikhilguptha07 (Repository Owner).
+
+*                           @nikhilguptha07
+
+# Module 1 — Frontend & UI/UX (Nikhil)
+/frontend/                  @nikhilguptha07
+
+# Module 2 — Backend & Groq AI Agent (Venky)
+/backend/                   @kolaVenky123 @nikhilguptha07
+
+# Module 3 — Hindsight Memory & Learning (Nagarjuna Manda)
+/memory/                    @mnagarjuna303-ops @nikhilguptha07
+
+# Module 4 — Supabase, Database, Integration & DevOps (Suvarna Raju)
+/database/                  @suvarnarajukavadi-pixel @nikhilguptha07
+/datasets/                  @suvarnarajukavadi-pixel @nikhilguptha07
+/scripts/                   @suvarnarajukavadi-pixel @nikhilguptha07
+/.github/                   @suvarnarajukavadi-pixel @nikhilguptha07
+/tests/integration/         @suvarnarajukavadi-pixel @nikhilguptha07
+
+# Shared Contracts & Architecture — require cross-team visibility
+/docs/API_CONTRACT.md       @nikhilguptha07 @kolaVenky123 @mnagarjuna303-ops @suvarnarajukavadi-pixel
+/docs/ARCHITECTURE.md       @nikhilguptha07 @kolaVenky123 @mnagarjuna303-ops @suvarnarajukavadi-pixel
+/docs/MEMORY_DESIGN.md      @nikhilguptha07 @kolaVenky123 @mnagarjuna303-ops
+/pyproject.toml             @nikhilguptha07 @kolaVenky123 @mnagarjuna303-ops @suvarnarajukavadi-pixel
