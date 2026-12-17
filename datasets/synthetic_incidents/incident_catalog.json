@@ -1,0 +1,573 @@
+{
+  "dataset_name": "sentinel-ai-synthetic-incidents",
+  "version": "1.0.0",
+  "synthetic": true,
+  "dataset_label": "SYNTHETIC_DEMO_DATA",
+  "disclaimer": "100% synthetic incident data created for SENTINEL AI testing, seeding, and Memory ON/OFF demonstrations. Contains zero real credentials or customer PII.",
+  "organizations": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "name": "SENTINEL Ops Demo Org",
+      "slug": "sentinel-ops-demo",
+      "hindsight_bank_id": "sentinel-org-550e8400-e29b-41d4-a716-446655440000",
+      "is_demo": true
+    },
+    {
+      "id": "660e8400-e29b-41d4-a716-446655440001",
+      "name": "Acme Isolated Tenant",
+      "slug": "acme-isolated-tenant",
+      "hindsight_bank_id": "sentinel-org-660e8400-e29b-41d4-a716-446655440001",
+      "is_demo": false
+    }
+  ],
+  "incidents": [
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1101",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "database_connection_exhaustion",
+      "is_recurring_pair_with": null,
+      "title": "Payment service returning HTTP 503 during peak checkout",
+      "service_name": "payment-service",
+      "environment": "production",
+      "description": "Checkout API calls started failing with 503 Service Unavailable 15 minutes after promotional traffic surge.",
+      "error_logs": "2026-12-10T10:14:22Z ERROR [checkout-worker-4] HikariPool-1 - Connection is not available, request timed out after 30000ms.\n2026-12-10T10:14:23Z WARN  [http-nio-8080] POST /api/payments/charge -> 503 Service Unavailable (active=10, idle=0, waiting=47)",
+      "reported_severity": "critical",
+      "classified_severity": "critical",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "database_connection_exhaustion",
+        "region": "ap-south-1",
+        "release": "v2.12.0",
+        "endpoint": "/api/payments/charge"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20001",
+        "severity": "critical",
+        "summary": "Checkout requests are timing out while acquiring PostgreSQL connections from HikariPool-1.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Database connection pool exhaustion caused by unclosed DB transactions under concurrent load.",
+            "confidence": 0.82,
+            "is_verified": false,
+            "rationale": "HikariPool active=10, idle=0, waiting=47 indicates all pooled connections are held."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Inspect pg_stat_activity for idle-in-transaction sessions and verify pool max_size configuration.",
+            "risk_level": "safe_read_only",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": false,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000001",
+        "outcome": "resolved",
+        "confirmed_root_cause": "PostgreSQL connection pool exhaustion caused by an unclosed DB session in the payment retry fallback handler.",
+        "successful_fix": "Wrapped retry query in explicit context manager to release connections and raised Hikari maximumPoolSize from 10 to 25.",
+        "failed_fixes": [
+          "Restarting payment-service pods temporarily cleared waiting threads for 4 minutes before pool exhaustion recurred."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: zero 503 responses after deploying v2.12.1.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000001",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_pay_001",
+        "verified": true,
+        "summary": "Verified fix for payment-service HikariPool exhaustion: close retry transaction context and tune pool to 25; pod restarts failed."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1102",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "recurring_production_incident",
+      "is_recurring_pair_with": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1101",
+      "title": "Checkout requests timing out with HTTP 503 after v2.14.3 deploy",
+      "service_name": "payment-service",
+      "environment": "production",
+      "description": "Post-deployment traffic sees intermittent HTTP 503 responses on payment capture with rising DB wait queue.",
+      "error_logs": "2026-12-16T05:21:10Z ERROR [payment-api-2] HikariPool-1 - Connection is not available, request timed out after 30000ms.\n2026-12-16T05:21:11Z ERROR [payment-api-2] Upstream checkout handler aborted with HTTP 503 (waiting_threads=38)",
+      "reported_severity": "high",
+      "classified_severity": "critical",
+      "status": "open",
+      "metadata": {
+        "synthetic": true,
+        "category": "recurring_production_incident",
+        "region": "ap-south-1",
+        "release": "v2.14.3",
+        "endpoint": "/api/payments/capture"
+      },
+      "analysis": null,
+      "verified_feedback": null,
+      "memory_reference": null
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1103",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "api_timeout",
+      "is_recurring_pair_with": null,
+      "title": "Order gateway returning HTTP 504 on /api/orders/history",
+      "service_name": "order-gateway",
+      "environment": "production",
+      "description": "Order history endpoint exceeds the 15s API gateway timeout for enterprise accounts with large order archives.",
+      "error_logs": "2026-12-11T14:08:44Z ERROR [envoy-ingress] upstream request timeout (504) GET /api/orders/history?range=365d duration=15003ms\n2026-12-11T14:08:45Z WARN  [order-gateway] gRPC deadline_exceeded calling order-ledger-svc:9090",
+      "reported_severity": "high",
+      "classified_severity": "high",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "api_timeout",
+        "region": "ap-south-1",
+        "release": "v4.3.1",
+        "endpoint": "/api/orders/history"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20003",
+        "severity": "high",
+        "summary": "Upstream order-ledger-svc query exceeded 15000ms gateway deadline for wide date-range requests.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Unbounded full-table scan on orders(account_id, created_at) without pagination or composite index.",
+            "confidence": 0.87,
+            "is_verified": false,
+            "rationale": "Timeouts occur specifically on range=365d queries while single-order fetches succeed."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Run EXPLAIN ANALYZE on order history query and enforce cursor pagination limit.",
+            "risk_level": "safe_read_only",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": true,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000003",
+        "outcome": "resolved",
+        "confirmed_root_cause": "Missing composite index on orders(organization_id, created_at DESC) combined with unbounded 365-day query.",
+        "successful_fix": "Added composite index concurrently and enforced max page size of 50 records with cursor pagination.",
+        "failed_fixes": [
+          "Increasing Envoy route timeout from 15s to 45s caused worker thread saturation without fixing slow queries."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: p99 latency dropped below 180ms.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000003",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_ord_003",
+        "verified": true,
+        "summary": "Verified fix for order-gateway 504 timeout: add composite index and cursor pagination; raising gateway timeout alone failed."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1104",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "memory_exhaustion",
+      "is_recurring_pair_with": null,
+      "title": "Analytics worker pods crashing with OOMKilled during nightly report",
+      "service_name": "analytics-worker",
+      "environment": "production",
+      "description": "Batch export job triggers container OOMKilled (exit code 137) every night when generating multi-month CSV exports.",
+      "error_logs": "2026-12-12T01:04:19Z ERROR [analytics-worker-7f9b] MemoryError: Unable to allocate 512 MiB for pandas DataFrame merge\n2026-12-12T01:04:21Z CRITICAL [kubelet] Container analytics-worker terminated with reason=OOMKilled exitCode=137 limit=2048Mi",
+      "reported_severity": "high",
+      "classified_severity": "high",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "memory_exhaustion",
+        "region": "ap-south-1",
+        "release": "v1.9.4",
+        "pod_memory_limit": "2048Mi"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20004",
+        "severity": "high",
+        "summary": "Analytics worker exhausted its 2048Mi container memory limit by materializing full export datasets in memory.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Unchunked in-memory DataFrame aggregation exceeds pod cgroup memory limit.",
+            "confidence": 0.9,
+            "is_verified": false,
+            "rationale": "MemoryError during DataFrame merge immediately precedes cgroup OOMKilled exit code 137."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Profile peak RSS by export size and stream rows in fixed chunks instead of loading full frames.",
+            "risk_level": "safe_read_only",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": true,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000004",
+        "outcome": "resolved",
+        "confirmed_root_cause": "Export job loaded entire 90-day event dataset into a single pandas DataFrame before CSV serialization.",
+        "successful_fix": "Switched export pipeline to server-side cursor streaming in 5,000-row chunks, keeping peak RSS under 380Mi.",
+        "failed_fixes": [
+          "Bumping pod memory limit from 2Gi to 3Gi delayed the crash by 10 minutes but still OOMKilled on larger tenants."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: nightly batch job completed stably for 4 consecutive nights.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000004",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_ana_004",
+        "verified": true,
+        "summary": "Verified fix for analytics-worker OOMKilled 137: stream CSV exports in 5000-row chunks; raising container RAM to 3Gi failed."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1105",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "authentication_failure",
+      "is_recurring_pair_with": null,
+      "title": "Auth edge proxy rejecting valid sessions with HTTP 401 after key rotation",
+      "service_name": "auth-edge-proxy",
+      "environment": "production",
+      "description": "42% of authenticated API requests fail with HTTP 401 Invalid Signature immediately following scheduled JWKS signing key rotation.",
+      "error_logs": "2026-12-08T03:02:11Z WARN  [auth-edge-proxy] JWT verification failed: kid='key-2026-12' not found in cached JWKS set (cache_ttl_remaining=82400s)\n2026-12-08T03:02:12Z ERROR [api-ingress] GET /api/v1/incidents -> 401 Unauthorized (reason=unknown_signing_kid)",
+      "reported_severity": "critical",
+      "classified_severity": "critical",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "authentication_failure",
+        "region": "ap-south-1",
+        "release": "v3.1.0",
+        "endpoint": "/api/v1/incidents"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20005",
+        "severity": "critical",
+        "summary": "Edge proxy cached the JWKS public key set for 24 hours without refreshing on unknown kid cache miss.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Stale JWKS cache in auth-edge-proxy rejects newly rotated signing key IDs.",
+            "confidence": 0.93,
+            "is_verified": false,
+            "rationale": "Logs explicitly state kid='key-2026-12' missing from cached JWKS with 82400s TTL remaining."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Verify active kids on the identity provider JWKS endpoint and check proxy cache refresh-on-miss behavior.",
+            "risk_level": "safe_read_only",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": false,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000005",
+        "outcome": "resolved",
+        "confirmed_root_cause": "auth-edge-proxy cached JWKS keys with a static 24h TTL and lacked rate-limited refresh-on-unknown-kid logic.",
+        "successful_fix": "Reduced JWKS cache TTL to 300s and enabled cooldown-protected JWKS reload whenever an unknown kid is encountered.",
+        "failed_fixes": [
+          "Asking affected users to clear cookies and re-login failed because newly issued tokens still used the rotated kid."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: 401 rate returned to baseline 0.02% within 2 minutes of patch.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000005",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_auth_005",
+        "verified": true,
+        "summary": "Verified fix for auth-edge-proxy 401 unknown_signing_kid: enable JWKS refresh-on-miss with 300s TTL; forcing user re-login failed."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1106",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "recurring_production_incident",
+      "is_recurring_pair_with": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1105",
+      "title": "Staging auth proxy returning 401 unknown_signing_kid after OIDC migration",
+      "service_name": "auth-edge-proxy",
+      "environment": "staging",
+      "description": "Newly deployed staging region replicas reject freshly minted Supabase Auth tokens with 401 Unauthorized.",
+      "error_logs": "2026-12-15T16:40:09Z WARN  [auth-edge-proxy-stg] JWT verification failed: kid='key-stg-04' not found in cached JWKS set\n2026-12-15T16:40:10Z ERROR [api-ingress-stg] POST /api/v1/incidents -> 401 Unauthorized (reason=unknown_signing_kid)",
+      "reported_severity": "medium",
+      "classified_severity": "high",
+      "status": "investigating",
+      "metadata": {
+        "synthetic": true,
+        "category": "recurring_production_incident",
+        "region": "ap-south-1",
+        "release": "v3.1.2-rc1",
+        "endpoint": "/api/v1/incidents"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20006",
+        "severity": "high",
+        "summary": "Staging auth-edge-proxy exhibits the same unknown_signing_kid JWKS cache staleness pattern previously seen in production.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Staging Helm chart overrides JWKS_REFRESH_ON_MISS=false or pins a stale static JWKS snapshot.",
+            "confidence": 0.89,
+            "is_verified": false,
+            "rationale": "Matches verified memory mem_synth_auth_005 where stale JWKS cache rejected newly rotated kid values."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Verify staging JWKS cache TTL and refresh-on-miss flags match production v3.1.1 before asking users to re-authenticate.",
+            "risk_level": "safe_read_only",
+            "source": "hindsight_verified_history"
+          }
+        ],
+        "memory_enabled": true,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": null,
+      "memory_reference": null
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1107",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "deployment_regression",
+      "is_recurring_pair_with": null,
+      "title": "Checkout API latency tripled immediately after release v2.18.0",
+      "service_name": "checkout-api",
+      "environment": "production",
+      "description": "Within 5 minutes of deploying checkout-api v2.18.0, p95 latency jumped from 140ms to 1900ms and DB CPU hit 94%.",
+      "error_logs": "2026-12-13T09:18:02Z WARN  [checkout-api] Slow request detected path=/api/checkout/summary duration=1890ms sql_queries=142\n2026-12-13T09:18:04Z WARN  [db-monitor] PostgreSQL primary CPU utilization at 94% (top query: SELECT * FROM cart_items WHERE cart_id = $1)",
+      "reported_severity": "high",
+      "classified_severity": "high",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "deployment_regression",
+        "region": "ap-south-1",
+        "release": "v2.18.0",
+        "previous_release": "v2.17.4"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20007",
+        "severity": "high",
+        "summary": "Release v2.18.0 introduced an N+1 query pattern executing 142 SQL queries per checkout summary request.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "ORM lazy-loading regression in v2.18.0 triggers per-item queries against cart_items.",
+            "confidence": 0.91,
+            "is_verified": false,
+            "rationale": "Log records sql_queries=142 for a single HTTP request and elevated DB CPU immediately post-deploy."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Compare v2.18.0 ORM fetch changes against v2.17.4 and verify if rollback restores p95 latency.",
+            "risk_level": "requires_engineer_approval",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": true,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000007",
+        "outcome": "resolved",
+        "confirmed_root_cause": "v2.18.0 replaced eager JOIN FETCH on cart_items with lazy per-item query inside serializer loop.",
+        "successful_fix": "Rolled back to v2.17.4 immediately, then shipped v2.18.1 with batched IN-clause prefetch and query-count regression test.",
+        "failed_fixes": [
+          "Scaling checkout-api pods from 4 to 10 increased database CPU saturation even further."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: query count reduced from 142 to 3 per request.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000007",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_chk_007",
+        "verified": true,
+        "summary": "Verified fix for checkout-api v2.18.0 N+1 regression: rollback and restore eager fetch; horizontal pod scaling worsened DB load."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1108",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "service_unavailability",
+      "is_recurring_pair_with": null,
+      "title": "Inventory service failing readiness probes with HTTP 503",
+      "service_name": "inventory-service",
+      "environment": "production",
+      "description": "All inventory-service pods dropped out of the load balancer pool because /health/ready began returning 503 after downstream cache blip.",
+      "error_logs": "2026-12-14T11:30:05Z ERROR [inventory-service] CircuitBreaker 'warehouse-cache' transitioned to OPEN state after 5 consecutive failures\n2026-12-14T11:30:07Z WARN  [kubelet] Readiness probe failed: HTTP probe failed with statuscode: 503 path=/health/ready",
+      "reported_severity": "critical",
+      "classified_severity": "critical",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "service_unavailability",
+        "region": "ap-south-1",
+        "release": "v1.4.2",
+        "endpoint": "/health/ready"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20008",
+        "severity": "critical",
+        "summary": "Readiness probe depends on an optional cache circuit breaker, removing healthy pods from traffic during transient cache recovery.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Coupling /health/ready to non-critical warehouse-cache circuit breaker caused total pod eviction.",
+            "confidence": 0.86,
+            "is_verified": false,
+            "rationale": "Readiness probe failed immediately after CircuitBreaker 'warehouse-cache' entered OPEN state."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Check warehouse-cache reachability and inspect /health/ready dependency checks.",
+            "risk_level": "safe_read_only",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": true,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000008",
+        "outcome": "resolved",
+        "confirmed_root_cause": "/health/ready marked pods unready whenever optional Redis cache circuit breaker opened, preventing fallback to primary DB.",
+        "successful_fix": "Decoupled /health/ready from optional cache health so inventory-service degrades gracefully to PostgreSQL read replica.",
+        "failed_fixes": [
+          "Manually deleting pods caused CrashLoop/unready cascade because cold pods still failed readiness checks."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: readiness probes stayed green during simulated cache failover.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000008",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_inv_008",
+        "verified": true,
+        "summary": "Verified fix for inventory-service 503 readiness cascade: decouple optional cache check from /health/ready; deleting pods worsened outage."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f1109",
+      "organization_id": "550e8400-e29b-41d4-a716-446655440000",
+      "category": "configuration_error",
+      "is_recurring_pair_with": null,
+      "title": "Notification service failing queue startup due to mismatched Redis scheme",
+      "service_name": "notification-service",
+      "environment": "staging",
+      "description": "Email and webhook notifications stopped dispatching in staging after config map update switched Redis endpoint to TLS.",
+      "error_logs": "2026-12-14T18:12:40Z ERROR [notification-worker] ConnectionError: Error 104 connecting to redis-stg.internal:6379. Connection reset by peer.\n2026-12-14T18:12:41Z WARN  [notification-worker] REDIS_URL scheme uses 'redis://' while broker requires TLS ('rediss://') on port 6379",
+      "reported_severity": "medium",
+      "classified_severity": "medium",
+      "status": "resolved",
+      "metadata": {
+        "synthetic": true,
+        "category": "configuration_error",
+        "region": "ap-south-1",
+        "release": "v2.0.5"
+      },
+      "analysis": {
+        "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20009",
+        "severity": "medium",
+        "summary": "Notification worker attempts plaintext Redis connection against a TLS-enforced broker due to URI scheme mismatch.",
+        "root_cause_hypotheses": [
+          {
+            "hypothesis": "Environment variable REDIS_URL uses plaintext 'redis://' instead of TLS 'rediss://'.",
+            "confidence": 0.95,
+            "is_verified": false,
+            "rationale": "Connection reset by peer paired with explicit warning about 'redis://' vs 'rediss://' scheme."
+          }
+        ],
+        "recommended_actions": [
+          {
+            "step": 1,
+            "action": "Inspect non-secret URI scheme prefix of REDIS_URL in staging config map and verify broker TLS port.",
+            "risk_level": "safe_read_only",
+            "source": "groq_reasoning"
+          }
+        ],
+        "memory_enabled": true,
+        "analysis_status": "completed",
+        "warnings": [],
+        "model_used": "openai/gpt-oss-120b"
+      },
+      "verified_feedback": {
+        "feedback_id": "99887766-5544-4333-8222-111100000009",
+        "outcome": "resolved",
+        "confirmed_root_cause": "Staging ConfigMap updated Redis broker to require TLS without updating URI scheme from redis:// to rediss://.",
+        "successful_fix": "Updated REDIS_URL scheme to rediss:// in staging secret store and added startup config schema validation.",
+        "failed_fixes": [
+          "Restarting notification-worker deployment without updating the ConfigMap repeated the connection reset loop."
+        ],
+        "recommendation_helpful": true,
+        "engineer_notes": "Synthetic verified resolution: queue backlog drained cleanly.",
+        "retained_in_memory": true
+      },
+      "memory_reference": {
+        "memory_reference_id": "44445555-6666-4777-8888-999900000009",
+        "operation": "retain",
+        "hindsight_document_id": "mem_synth_ntf_009",
+        "verified": true,
+        "summary": "Verified fix for notification-service Redis connection reset: switch scheme to rediss:// and validate startup config; restarts alone failed."
+      }
+    },
+    {
+      "incident_id": "8a1c6f42-3b7e-4b64-9a41-61f49a7f2101",
+      "organization_id": "660e8400-e29b-41d4-a716-446655440001",
+      "category": "configuration_error",
+      "is_recurring_pair_with": null,
+      "title": "Tenant-isolated billing worker CORS rejection in Acme workspace",
+      "service_name": "acme-billing-api",
+      "environment": "production",
+      "description": "Synthetic cross-tenant isolation canary incident belonging solely to Acme Isolated Tenant; must never appear in SENTINEL Ops Demo Org queries.",
+      "error_logs": "2026-12-15T08:00:00Z ERROR [acme-billing-api] CORS_ORIGINS missing https://billing.acme-isolated.example causing preflight 403",
+      "reported_severity": "low",
+      "classified_severity": "low",
+      "status": "open",
+      "metadata": {
+        "synthetic": true,
+        "category": "configuration_error",
+        "tenant_isolation_canary": true
+      },
+      "analysis": null,
+      "verified_feedback": null,
+      "memory_reference": null
+    }
+  ]
+}
