@@ -1,0 +1,179 @@
+"""Incident lifecycle, AI analysis, feedback, and memory evidence routes."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, status
+
+from backend.app.api.deps import (
+    get_incident_agent,
+    get_repository,
+    require_org_membership,
+)
+from backend.app.core.errors import AppError
+from backend.app.core.logging import log_audit_event
+from backend.app.core.security import AuthenticatedUser, get_current_user
+from backend.app.repositories.base import IncidentRepository
+from backend.app.schemas.analysis import AnalysisResponse, AnalyzeIncidentRequest
+from backend.app.schemas.common import IncidentStatus, Severity
+from backend.app.schemas.feedback import FeedbackCreateRequest, FeedbackResponse
+from backend.app.schemas.incidents import (
+    IncidentCreateRequest,
+    IncidentDetailResponse,
+    IncidentListResponse,
+    IncidentResponse,
+)
+from backend.app.schemas.memories import IncidentMemoriesResponse
+from backend.app.services.incident_agent import IncidentAgentService
+
+router = APIRouter(prefix="/incidents", tags=["incidents"])
+
+
+def _get_authorized_incident(
+    incident_id: UUID,
+    user: AuthenticatedUser,
+    repository: IncidentRepository,
+) -> IncidentResponse:
+    incident = repository.get_incident(incident_id, user_id=user.user_id)
+    if incident is None:
+        raise AppError(
+            status_code=404,
+            code="NOT_FOUND",
+            message="Incident not found.",
+        )
+    require_org_membership(repository, user, incident.organization_id)
+    return incident
+
+
+@router.post(
+    "",
+    response_model=IncidentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_incident(
+    payload: IncidentCreateRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+) -> IncidentResponse:
+    """Create and persist a new engineering incident."""
+    require_org_membership(repository, user, payload.organization_id)
+    created = repository.create_incident(user.user_id, payload)
+    log_audit_event(
+        "incident.created",
+        incident_id=created.incident_id,
+        organization_id=created.organization_id,
+        service_name=created.service_name,
+        environment=created.environment,
+    )
+    return created
+
+
+@router.get("", response_model=IncidentListResponse)
+def list_incidents(
+    organization_id: UUID | None = Query(default=None),
+    service_name: str | None = Query(default=None, min_length=1, max_length=100),
+    incident_status: IncidentStatus | None = Query(default=None, alias="status"),
+    severity: Severity | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+) -> IncidentListResponse:
+    """List incidents scoped to the caller's authorized organization(s)."""
+    if organization_id is not None:
+        require_org_membership(repository, user, organization_id)
+        org_ids = [organization_id]
+    else:
+        org_ids = repository.get_user_organization_ids(user.user_id)
+
+    items, total = repository.list_incidents(
+        organization_ids=org_ids,
+        service_name=service_name,
+        status=str(incident_status.value) if incident_status else None,
+        severity=str(severity.value) if severity else None,
+        limit=limit,
+        offset=offset,
+        user_id=user.user_id,
+    )
+    return IncidentListResponse(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/{incident_id}", response_model=IncidentDetailResponse)
+def get_incident_details(
+    incident_id: UUID,
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+) -> IncidentDetailResponse:
+    """Return full incident details, latest AI analysis, and feedback history."""
+    incident = _get_authorized_incident(incident_id, user, repository)
+    latest_analysis = repository.get_latest_analysis(
+        incident_id,
+        organization_id=incident.organization_id,
+        user_id=user.user_id,
+    )
+    feedback_history = repository.list_feedback_for_incident(
+        incident_id,
+        organization_id=incident.organization_id,
+        user_id=user.user_id,
+    )
+    return IncidentDetailResponse(
+        **incident.model_dump(),
+        latest_analysis=latest_analysis,
+        feedback_history=feedback_history,
+    )
+
+
+@router.post("/{incident_id}/analyze", response_model=AnalysisResponse)
+def analyze_incident(
+    incident_id: UUID,
+    payload: AnalyzeIncidentRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+    agent: IncidentAgentService = Depends(get_incident_agent),
+) -> AnalysisResponse:
+    """Analyze an incident using Groq and (when enabled) Hindsight memory."""
+    incident = _get_authorized_incident(incident_id, user, repository)
+    return agent.analyze_incident(incident, payload, user_id=user.user_id, persist=True)
+
+
+@router.post(
+    "/{incident_id}/feedback",
+    response_model=FeedbackResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_incident_feedback(
+    incident_id: UUID,
+    payload: FeedbackCreateRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+    agent: IncidentAgentService = Depends(get_incident_agent),
+) -> FeedbackResponse:
+    """Submit engineer verification feedback and retain verified learning in Hindsight."""
+    incident = _get_authorized_incident(incident_id, user, repository)
+    if payload.analysis_id is not None:
+        linked = repository.get_analysis(
+            payload.analysis_id,
+            organization_id=incident.organization_id,
+            user_id=user.user_id,
+        )
+        if linked is None or linked.incident_id != incident.incident_id:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message="Referenced analysis was not found for this incident.",
+            )
+    return agent.process_feedback(incident, user.user_id, payload)
+
+
+@router.get("/{incident_id}/memories", response_model=IncidentMemoriesResponse)
+def get_incident_memories(
+    incident_id: UUID,
+    refresh: bool = Query(default=False),
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+    agent: IncidentAgentService = Depends(get_incident_agent),
+) -> IncidentMemoriesResponse:
+    """Return stored memory references and optional live Hindsight recall/reflect trace."""
+    incident = _get_authorized_incident(incident_id, user, repository)
+    return agent.get_incident_memories(incident, user_id=user.user_id, refresh=refresh)

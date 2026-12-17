@@ -1,1 +1,1 @@
-"""Business logic and external service integrations (Member 2 on feature/backend)."""
+"""Backend service layer for AI reasoning, Hindsight memory integration, and agent orchestration."""
