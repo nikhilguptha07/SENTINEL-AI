@@ -1,7 +1,12 @@
-"""Top-level API v1 router registry (endpoints implemented on feature/backend)."""
+"""Top-level API v1 router registry."""
 
 from fastapi import APIRouter
 
-api_v1_router = APIRouter(prefix="/api/v1")
+from backend.app.api.demo import router as demo_router
+from backend.app.api.incidents import router as incidents_router
+from backend.app.api.metrics import router as metrics_router
 
-# Member 2 (@kolaVenky123) registers incidents, analysis, feedback, memories, demo, and metrics routers here.
+api_v1_router = APIRouter(prefix="/api/v1")
+api_v1_router.include_router(incidents_router)
+api_v1_router.include_router(demo_router)
+api_v1_router.include_router(metrics_router)
