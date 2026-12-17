@@ -1,0 +1,214 @@
+"""Abstract repository protocol matching Suvarna Raju's Supabase schema."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Protocol
+from uuid import UUID
+
+from backend.app.schemas.analysis import AnalysisResponse
+from backend.app.schemas.feedback import (
+    FeedbackCreateRequest,
+    FeedbackRecordItem,
+    FeedbackRetentionJob,
+)
+from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
+from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse
+
+
+class IncidentRepository(Protocol):
+    """Typed persistence contract requiring verified user identity and org scope."""
+
+    def is_org_member(self, user_id: UUID, organization_id: UUID) -> bool:
+        """Return True if ``user_id`` belongs to ``organization_id``."""
+
+    def get_org_member_role(self, user_id: UUID, organization_id: UUID) -> str | None:
+        """Return the validated server-side role (owner, admin, member) or None."""
+
+    def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
+        """Return all organization IDs the user belongs to."""
+
+    def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
+        """Persist a newly reported incident after verifying organization membership."""
+
+    def get_incident(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> IncidentResponse | None:
+        """Fetch an incident scoped to the verified user's authorized organization(s)."""
+
+    def list_incidents(
+        self,
+        *,
+        user_id: UUID,
+        organization_ids: list[UUID],
+        service_name: str | None = None,
+        status: str | None = None,
+        severity: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[IncidentListItem], int]:
+        """Return paginated incidents filtered by accessible organizations and query filters."""
+
+    def update_incident_after_analysis(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID,
+        classified_severity: str,
+        new_status: str | None = None,
+    ) -> IncidentResponse | None:
+        """Update incident severity and status following analysis."""
+
+    def update_incident_status(
+        self,
+        incident_id: UUID,
+        status: str,
+        *,
+        user_id: UUID,
+        organization_id: UUID,
+    ) -> IncidentResponse | None:
+        """Update incident lifecycle status."""
+
+    def save_analysis(
+        self,
+        organization_id: UUID,
+        analysis: AnalysisResponse,
+        *,
+        user_id: UUID,
+    ) -> AnalysisResponse:
+        """Persist an incident analysis result."""
+
+    def get_latest_analysis(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> AnalysisResponse | None:
+        """Return the most recent non-failed analysis for an incident, if any."""
+
+    def get_analysis(
+        self,
+        analysis_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> AnalysisResponse | None:
+        """Return a specific analysis record by ID."""
+
+    def save_feedback(
+        self,
+        *,
+        organization_id: UUID,
+        incident_id: UUID,
+        user_id: UUID,
+        payload: FeedbackCreateRequest,
+        retained_in_memory: bool,
+    ) -> FeedbackRecordItem:
+        """Persist engineer verification feedback."""
+
+    def mark_feedback_memory_retained(
+        self,
+        feedback_id: UUID,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+    ) -> FeedbackRecordItem | None:
+        """Mark an existing feedback record as successfully retained in Hindsight."""
+
+    def list_feedback_for_incident(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> list[FeedbackRecordItem]:
+        """Return chronological feedback history for an incident."""
+
+    def save_memory_reference(
+        self,
+        *,
+        organization_id: UUID,
+        incident_id: UUID,
+        bank_id: str,
+        operation: str,
+        hindsight_document_id: str | None,
+        verified: bool,
+        summary: str | None,
+        user_id: UUID,
+        feedback_id: UUID | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> MemoryReferenceItem:
+        """Persist an audit trail entry for a Hindsight operation."""
+
+    def list_memory_references(
+        self,
+        incident_id: UUID,
+        *,
+        user_id: UUID,
+        organization_id: UUID | None = None,
+    ) -> list[MemoryReferenceItem]:
+        """Return stored memory references for an incident."""
+
+    def claim_feedback_retention_job(
+        self,
+        *,
+        organization_id: UUID,
+        incident_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        idempotency_key: str,
+        hindsight_document_id: str,
+        worker_id: str,
+        lease_seconds: int = 30,
+        now: datetime | None = None,
+    ) -> tuple[FeedbackRetentionJob, str | None]:
+        """Atomically create or claim a retention job with lease and fencing token."""
+
+    def complete_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        hindsight_document_id: str,
+        memory_reference_id: str | None,
+        now: datetime | None = None,
+    ) -> FeedbackRetentionJob:
+        """Complete a claimed retention job if and only if the fencing token and lease are valid."""
+
+    def fail_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        error_message: str,
+    ) -> FeedbackRetentionJob:
+        """Transition a claimed retention job to retry_pending when still holding the active claim."""
+
+    def get_feedback_retention_job(
+        self,
+        *,
+        organization_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+    ) -> FeedbackRetentionJob | None:
+        """Fetch retention job status for a feedback record."""
+
+    def get_metrics(
+        self,
+        organization_id: UUID,
+        *,
+        user_id: UUID,
+    ) -> MetricsResponse:
+        """Compute organization-scoped operational metrics strictly from stored records."""
