@@ -79,7 +79,11 @@ def _get_git_tracked_files(root: Path) -> set[str] | None:
             return None
 
         raw = ls_res.stdout.decode("utf-8", errors="replace")
-        return {entry for entry in raw.split("\0") if entry}
+        return {
+            PurePosixPath(entry.replace("\\", "/")).as_posix()
+            for entry in raw.split("\0")
+            if entry
+        }
 
     except (OSError, subprocess.SubprocessError):
         return None
@@ -208,127 +212,118 @@ def list_scan_candidates(root: Path = REPO_ROOT) -> list[str]:
     return sorted(set(tracked) | set(untracked_unignored))
 
 
-def scan_repository(root: Path = REPO_ROOT) -> list[str]:
-    """Return findings without ever printing raw matched secret values."""
-    resolved_root = root.resolve()
-
-    try:
-        candidates = list_scan_candidates(resolved_root)
-
-    except SecretScanError as exc:
-        return [str(exc)]
-
-    findings: list[str] = []
-
-    # First validate all non-example .env files, including ignored local files.
-    tracked_files: set[str] | None = None
-    git_checked = False
+def _collect_workspace_files(resolved_root: Path, candidates: list[str]) -> dict[str, Path]:
+    """Collect deduplicated relative POSIX file paths in workspace and Git index."""
+    files_to_scan: dict[str, Path] = {}
 
     for path in resolved_root.rglob("*"):
         if not path.is_file():
             continue
 
         rel_path = path.relative_to(resolved_root)
-
         if any(part in SKIP_DIR_NAMES for part in rel_path.parts):
             continue
 
-        rel = rel_path.as_posix()
+        try:
+            resolved_file = path.resolve()
+            resolved_file.relative_to(resolved_root)
+        except (OSError, ValueError):
+            continue
 
-        is_env_file = (
-            path.name == ".env"
-            or path.name.startswith(".env.")
-        )
+        files_to_scan[rel_path.as_posix()] = resolved_file
+
+    seen_keys = (
+        {key.casefold() for key in files_to_scan}
+        if os.name == "nt"
+        else set(files_to_scan)
+    )
+    for rel in candidates:
+        rel_parts = PurePosixPath(rel).parts
+        if any(part in SKIP_DIR_NAMES for part in rel_parts):
+            continue
+        lookup_key = rel.casefold() if os.name == "nt" else rel
+        if lookup_key in seen_keys:
+            continue
+
+        candidate_path = (resolved_root / Path(*rel_parts)).resolve()
+        try:
+            candidate_path.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if not candidate_path.is_file():
+            continue
+
+        files_to_scan[rel] = candidate_path
+        seen_keys.add(lookup_key)
+
+    return files_to_scan
+
+
+def scan_repository(root: Path = REPO_ROOT) -> list[str]:
+    """Return findings without ever printing raw matched secret values."""
+    resolved_root = root.resolve()
+
+    git_error: str | None = None
+    try:
+        candidates = list_scan_candidates(resolved_root)
+    except SecretScanError as exc:
+        candidates = []
+        git_error = str(exc)
+
+    files_to_scan = _collect_workspace_files(resolved_root, candidates)
+    findings: list[str] = []
+    tracked_files: set[str] | None = None
+    git_checked = git_error is not None
+
+    for rel in sorted(files_to_scan):
+        path = files_to_scan[rel]
+        is_env_file = path.name == ".env" or path.name.startswith(".env.")
 
         if is_env_file and rel not in ALLOWED_ENV_EXAMPLE_FILES:
             if not git_checked:
                 tracked_files = _get_git_tracked_files(resolved_root)
                 git_checked = True
 
-            env_finding = _check_env_file_policy(
-                resolved_root,
-                rel,
-                tracked_files,
-            )
-
-            if env_finding is not None:
-                findings.append(env_finding)
-
-            # Local .env files verified as untracked and ignored
-            # must not be scanned for secret-pattern false positives.
-            continue
-
-    # Scan Git-tracked and untracked, non-ignored candidate files.
-    for rel in candidates:
-        rel_parts = PurePosixPath(rel).parts
-
-        if any(part in SKIP_DIR_NAMES for part in rel_parts):
-            continue
-
-        path = (
-            resolved_root / Path(*rel_parts)
-        ).resolve()
-
-        # Prevent paths from escaping the repository root.
-        try:
-            path.relative_to(resolved_root)
-        except ValueError:
-            continue
-
-        if not path.is_file():
-            continue
-
-        # Non-example .env files were already handled above.
-        if (
-            path.name == ".env"
-            or (
-                path.name.startswith(".env.")
-                and rel not in ALLOWED_ENV_EXAMPLE_FILES
-            )
-        ):
-            continue
+            env_finding = _check_env_file_policy(resolved_root, rel, tracked_files)
+            if env_finding is None:
+                # Verified untracked and Git-ignored local .env files must not
+                # trigger secret-pattern false positives.
+                continue
+            findings.append(env_finding)
 
         if path.suffix.lower() in BINARY_SUFFIXES:
             continue
 
         try:
             content = path.read_text(encoding="utf-8")
-
         except (UnicodeDecodeError, OSError):
             continue
 
         # Detect known secret patterns without printing secret values.
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(content):
-                findings.append(
-                    f"Potential {label} detected in {rel} (redacted)"
-                )
+                findings.append(f"Potential {label} detected in {rel} (redacted)")
 
         # Prevent privileged backend keys from being referenced in frontend files.
-        if rel.startswith(
-            ("frontend/src/", "frontend/public/")
-        ) or rel in {
+        if rel.startswith(("frontend/src/", "frontend/public/")) or rel in {
             "frontend/index.html",
             "frontend/.env.example",
         }:
             lines_to_check = (
-                [
-                    ln
-                    for ln in content.splitlines()
-                    if not ln.lstrip().startswith("#")
-                ]
+                [ln for ln in content.splitlines() if not ln.lstrip().startswith("#")]
                 if rel == "frontend/.env.example"
                 else content.splitlines()
             )
-
             cleaned = "\n".join(lines_to_check)
 
             for key_name in FORBIDDEN_FRONTEND_KEYS:
                 if key_name in cleaned:
                     findings.append(
-                        f"Forbidden privileged key '{key_name}' "
-                        f"referenced in frontend file {rel}"
+                        f"Forbidden privileged key '{key_name}' referenced in frontend file {rel}"
                     )
+
+    if git_error is not None:
+        findings.append(git_error)
 
     return findings
 
