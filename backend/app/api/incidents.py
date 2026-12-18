@@ -13,6 +13,7 @@ from backend.app.api.deps import (
 )
 from backend.app.core.errors import AppError
 from backend.app.core.logging import log_audit_event
+from backend.app.core.sanitization import redact_for_external, sanitize_incident_for_role
 from backend.app.core.security import AuthenticatedUser, get_current_user
 from backend.app.repositories.base import IncidentRepository
 from backend.app.schemas.analysis import AnalysisResponse, AnalyzeIncidentRequest
@@ -57,7 +58,7 @@ def create_incident(
     repository: IncidentRepository = Depends(get_repository),
 ) -> IncidentResponse:
     """Create and persist a new engineering incident."""
-    require_org_membership(repository, user, payload.organization_id)
+    role = require_org_membership(repository, user, payload.organization_id)
     created = repository.create_incident(user.user_id, payload)
     log_audit_event(
         "incident.created",
@@ -66,7 +67,7 @@ def create_incident(
         service_name=created.service_name,
         environment=created.environment,
     )
-    return created
+    return sanitize_incident_for_role(created, role)
 
 
 @router.get("", response_model=IncidentListResponse)
@@ -96,6 +97,17 @@ def list_incidents(
         offset=offset,
         user_id=user.user_id,
     )
+    roles = {repository.get_org_member_role(user.user_id, oid) for oid in org_ids}
+    if org_ids and (not roles or not roles.issubset({"owner", "admin"})):
+        items = [
+            item.model_copy(
+                update={
+                    "title": redact_for_external(item.title),
+                    "service_name": redact_for_external(item.service_name),
+                }
+            )
+            for item in items
+        ]
     return IncidentListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -107,6 +119,8 @@ def get_incident_details(
 ) -> IncidentDetailResponse:
     """Return full incident details, latest AI analysis, and feedback history."""
     incident = _get_authorized_incident(incident_id, user, repository)
+    role = repository.get_org_member_role(user.user_id, incident.organization_id)
+    safe_incident = sanitize_incident_for_role(incident, role)
     latest_analysis = repository.get_latest_analysis(
         incident_id,
         organization_id=incident.organization_id,
@@ -118,7 +132,7 @@ def get_incident_details(
         user_id=user.user_id,
     )
     return IncidentDetailResponse(
-        **incident.model_dump(),
+        **safe_incident.model_dump(),
         latest_analysis=latest_analysis,
         feedback_history=feedback_history,
     )

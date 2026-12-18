@@ -12,7 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
-from backend.app.core.sanitization import redact_secrets
+from backend.app.core.sanitization import redact_for_external, redact_metadata_dict
 
 
 def generate_request_id() -> str:
@@ -55,11 +55,13 @@ class AppError(Exception):
         message: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
+        safe_message = redact_for_external(message)
+        safe_details = redact_metadata_dict(details)
+        super().__init__(safe_message)
         self.status_code = status_code
         self.code = code
-        self.message = redact_secrets(message)
-        self.details = details or {}
+        self.message = safe_message
+        self.details = safe_details
 
 
 def error_envelope_response(
@@ -76,8 +78,8 @@ def error_envelope_response(
         content={
             "error": {
                 "code": code,
-                "message": redact_secrets(message),
-                "details": details or {},
+                "message": redact_for_external(message),
+                "details": redact_metadata_dict(details),
                 "request_id": request_id,
             }
         },
@@ -120,8 +122,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         safe_errors = [
             {
-                "loc": [str(part) for part in err.get("loc", [])],
-                "msg": redact_secrets(str(err.get("msg", "Invalid value"))),
+                "loc": [redact_for_external(str(part)) for part in err.get("loc", [])],
+                "msg": redact_for_external(str(err.get("msg", "Invalid value"))),
                 "type": str(err.get("type", "value_error")),
             }
             for err in exc.errors()

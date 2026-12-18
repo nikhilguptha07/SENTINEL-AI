@@ -9,7 +9,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from backend.app.core.config import Settings
-from backend.app.core.sanitization import redact_secrets
+from backend.app.core.sanitization import redact_for_external
 from memory import (
     FeedbackMemoryPayload,
     HindsightMemoryClient,
@@ -21,6 +21,7 @@ from memory import (
     ReflectResult,
     RetainResult,
     build_org_bank_id,
+    is_verified_resolution,
     recall_similar_incidents,
     reflect_incident_patterns,
     retain_verified_feedback,
@@ -50,21 +51,22 @@ class MemoryAdapter(Protocol):
 
 
 def _sanitize_feedback_payload(payload: FeedbackMemoryPayload) -> FeedbackMemoryPayload:
-    """Redact secrets and PII before retaining engineer feedback in Hindsight."""
+    """Redact secrets, PII, and client IPs before retaining engineer feedback in Hindsight."""
     return payload.model_copy(
         update={
-            "symptoms": redact_secrets(payload.symptoms),
+            "service_name": redact_for_external(payload.service_name),
+            "symptoms": redact_for_external(payload.symptoms),
             "confirmed_root_cause": (
-                redact_secrets(payload.confirmed_root_cause)
+                redact_for_external(payload.confirmed_root_cause)
                 if payload.confirmed_root_cause
                 else None
             ),
             "successful_fix": (
-                redact_secrets(payload.successful_fix) if payload.successful_fix else None
+                redact_for_external(payload.successful_fix) if payload.successful_fix else None
             ),
-            "failed_fixes": [redact_secrets(item) for item in payload.failed_fixes],
+            "failed_fixes": [redact_for_external(item) for item in payload.failed_fixes],
             "engineer_notes": (
-                redact_secrets(payload.engineer_notes) if payload.engineer_notes else None
+                redact_for_external(payload.engineer_notes) if payload.engineer_notes else None
             ),
         }
     )
@@ -128,11 +130,14 @@ class HindsightMemoryAdapter:
         *,
         document_id: str | None = None,
     ) -> RetainResult:
-        del document_id  # memory.schemas.FeedbackMemoryPayload does not expose document_id yet.
         bank_id = self.bank_id_for_org(payload.organization_id)
         sanitized_payload = _sanitize_feedback_payload(payload)
         try:
-            return retain_verified_feedback(sanitized_payload, client=self._client)
+            return retain_verified_feedback(
+                sanitized_payload,
+                client=self._client,
+                document_id=document_id,
+            )
         except Exception:
             return RetainResult(
                 status=MemoryOperationStatus.FAILED,
@@ -269,7 +274,27 @@ class MockMemoryAdapter:
         bank_id = self.bank_id_for_org(payload.organization_id)
         sanitized = _sanitize_feedback_payload(payload)
         narrative = format_feedback_narrative(sanitized)
-        doc_id = document_id or f"mock_mem_{uuid4().hex[:10]}"
+        verified_resolution = is_verified_resolution(sanitized)
+        doc_id = (
+            document_id
+            or (f"sentinel-fb-{sanitized.feedback_id}" if sanitized.feedback_id else None)
+            or f"mock_mem_{uuid4().hex[:10]}"
+        )
+        tags = [
+            f"service:{redact_for_external(sanitized.service_name)}",
+            f"env:{redact_for_external(sanitized.environment)}",
+            f"outcome:{redact_for_external(sanitized.outcome)}",
+            "verified:true" if verified_resolution else "verified:false",
+            "epistemic:verified" if verified_resolution else "epistemic:hypothesis",
+        ]
+        metadata: dict[str, object] = {
+            "incident_id": sanitized.incident_id,
+            "organization_id": sanitized.organization_id,
+            "outcome": sanitized.outcome,
+            "verified": verified_resolution,
+        }
+        if sanitized.feedback_id:
+            metadata["feedback_id"] = sanitized.feedback_id
         record = MemoryRecord(
             memory_id=doc_id,
             incident_ref=sanitized.incident_id,
@@ -277,19 +302,9 @@ class MockMemoryAdapter:
             text=narrative,
             outcome=sanitized.outcome,
             relevance_score=None,
-            verified=True,
-            tags=[
-                f"service:{sanitized.service_name}",
-                f"env:{sanitized.environment}",
-                f"outcome:{sanitized.outcome}",
-                "verified:true",
-            ],
-            metadata={
-                "incident_id": sanitized.incident_id,
-                "organization_id": sanitized.organization_id,
-                "outcome": sanitized.outcome,
-                "verified": True,
-            },
+            verified=verified_resolution,
+            tags=tags,
+            metadata=metadata,
             recorded_at=sanitized.verified_at,
         )
         with self._lock:

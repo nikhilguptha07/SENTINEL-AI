@@ -33,8 +33,9 @@ def _build_reflect_kwargs(
 ) -> dict[str, Any]:
     """Construct redacted SDK arguments for Hindsight ``reflect`` / ``areflect``."""
     cleaned_query = redact_sensitive_text(query.query).strip()
-    if query.service_name and query.service_name.lower() not in cleaned_query.lower():
-        effective_query = f"For service '{query.service_name}': {cleaned_query}"
+    cleaned_service = redact_sensitive_text(query.service_name).strip() if query.service_name else ""
+    if cleaned_service and cleaned_service.lower() not in cleaned_query.lower():
+        effective_query = f"For service '{cleaned_service}': {cleaned_query}"
     else:
         effective_query = cleaned_query
 
@@ -48,7 +49,11 @@ def _build_reflect_kwargs(
         "budget": budget,
         "context": effective_context,
     }
-    cleaned_tags = [t.strip() for t in (tags or []) if t.strip()]
+    cleaned_tags = [
+        cleaned_tag
+        for t in (tags or [])
+        if (cleaned_tag := redact_sensitive_text(t).strip())
+    ]
     if cleaned_tags:
         kwargs["tags"] = cleaned_tags
         kwargs["tags_match"] = "any_strict"

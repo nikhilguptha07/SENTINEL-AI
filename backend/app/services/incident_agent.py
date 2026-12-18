@@ -10,7 +10,12 @@ from uuid import UUID, uuid4
 
 from backend.app.core.errors import AppError
 from backend.app.core.logging import log_audit_event
-from backend.app.core.sanitization import extract_log_signatures, redact_secrets
+from backend.app.core.sanitization import (
+    extract_log_signatures,
+    redact_for_external,
+    sanitize_analysis_response,
+    sanitize_feedback_create_request,
+)
 from backend.app.repositories.base import IncidentRepository
 from backend.app.schemas.analysis import (
     AnalysisResponse,
@@ -38,7 +43,13 @@ from backend.app.schemas.memories import (
 )
 from backend.app.services.groq_service import GroqIncidentAnalyzer, GroqProviderError
 from backend.app.services.memory_adapter import MemoryAdapter
-from memory import FeedbackMemoryPayload, MemoryOperationStatus, RecallQuery, ReflectQuery
+from memory import (
+    FeedbackMemoryPayload,
+    MemoryOperationStatus,
+    RecallQuery,
+    ReflectQuery,
+    is_verified_resolution,
+)
 
 
 def _enum_val(value: Any) -> Any:
@@ -88,8 +99,13 @@ class IncidentAgentService:
 
     @staticmethod
     def _build_memory_query(incident: IncidentResponse) -> str:
-        log_excerpt = redact_secrets(incident.error_logs)[:600]
-        return f"{incident.service_name} {incident.title} {incident.description[:300]} {log_excerpt}".strip()
+        log_excerpt = redact_for_external(incident.error_logs)[:600]
+        return (
+            f"{redact_for_external(incident.service_name)} "
+            f"{redact_for_external(incident.title)} "
+            f"{redact_for_external(incident.description[:300])} "
+            f"{log_excerpt}"
+        ).strip()
 
     @staticmethod
     def _build_log_evidence(error_logs: str) -> list[EvidenceReference]:
@@ -208,7 +224,7 @@ class IncidentAgentService:
                 RecallQuery(
                     organization_id=org_id_str,
                     query=query_text,
-                    service_name=incident.service_name,
+                    service_name=redact_for_external(incident.service_name),
                     max_results=request.max_recalled_memories,
                     memory_enabled=True,
                 )
@@ -222,12 +238,16 @@ class IncidentAgentService:
                 degraded_no_memory = True
             else:
                 for rec in recall_res.memories[: request.max_recalled_memories]:
-                    summary_text = redact_secrets(rec.text)[:400]
+                    summary_text = redact_for_external(rec.text)[:400]
                     recalled_items.append(
                         RecalledMemoryItem(
                             memory_id=rec.memory_id,
                             incident_ref=rec.incident_ref,
-                            service_name=rec.service_name,
+                            service_name=(
+                                redact_for_external(rec.service_name)
+                                if rec.service_name is not None
+                                else None
+                            ),
                             summary=summary_text,
                             outcome=rec.outcome,
                             relevance_score=rec.relevance_score,
@@ -245,19 +265,27 @@ class IncidentAgentService:
                         )
                     )
                 if persist:
+                    verified_count = sum(1 for item in recalled_items if item.verified)
+                    unverified_count = len(recalled_items) - verified_count
                     try:
                         self._repo.save_memory_reference(
                             organization_id=incident.organization_id,
                             incident_id=incident.incident_id,
                             bank_id=bank_id,
                             operation=MemoryOperation.RECALL.value,
-                            hindsight_document_id=(
-                                recalled_items[0].memory_id if recalled_items else None
+                            hindsight_document_id=None,
+                            verified=(bool(recalled_items) and unverified_count == 0),
+                            summary=(
+                                f"Recalled {len(recalled_items)} historical memory record(s) "
+                                f"({verified_count} verified, {unverified_count} unverified)."
                             ),
-                            verified=any(item.verified for item in recalled_items),
-                            summary=f"Recalled {len(recalled_items)} historical memory record(s).",
                             user_id=user_id,
-                            metadata={"recalled_count": len(recalled_items)},
+                            metadata={
+                                "recalled_count": len(recalled_items),
+                                "verified_count": verified_count,
+                                "unverified_count": unverified_count,
+                                "recalled_memory_ids": [item.memory_id for item in recalled_items],
+                            },
                         )
                     except AppError:
                         warnings.append(
@@ -269,7 +297,7 @@ class IncidentAgentService:
                     ReflectQuery(
                         organization_id=org_id_str,
                         query=query_text,
-                        service_name=incident.service_name,
+                        service_name=redact_for_external(incident.service_name),
                         memory_enabled=True,
                     )
                 )
@@ -280,7 +308,7 @@ class IncidentAgentService:
                 ):
                     degraded_no_memory = True
                 elif reflect_res.insight_text:
-                    reflection_insight = redact_secrets(reflect_res.insight_text)
+                    reflection_insight = redact_for_external(reflect_res.insight_text)
                     evidence_refs.append(
                         EvidenceReference(
                             type=EvidenceType.HINDSIGHT_REFLECT,
@@ -351,10 +379,10 @@ class IncidentAgentService:
                 summary=summary_with_uncertainty,
                 root_cause_hypotheses=[
                     RootCauseHypothesis(
-                        hypothesis=redact_secrets(h.hypothesis),
+                        hypothesis=redact_for_external(h.hypothesis),
                         confidence=h.confidence,
                         is_verified=False,
-                        rationale=redact_secrets(h.rationale),
+                        rationale=redact_for_external(h.rationale),
                     )
                     for h in structured.root_cause_hypotheses
                 ],
@@ -397,6 +425,7 @@ class IncidentAgentService:
                 created_at=now,
             )
 
+        analysis = sanitize_analysis_response(analysis)
         if persist:
             saved = self._repo.save_analysis(
                 incident.organization_id,
@@ -471,25 +500,53 @@ class IncidentAgentService:
         lease_seconds: int = 30,
     ) -> FeedbackResponse:
         """Persist engineer feedback and execute DB-backed, lease-fenced memory retention."""
+        raw_payload = payload
+        payload = sanitize_feedback_create_request(raw_payload)
         warnings: list[str] = []
         org_id_str = str(incident.organization_id)
         bank_id = self._memory.bank_id_for_org(org_id_str)
         active_worker = worker_id or f"worker_{uuid4().hex[:8]}"
+        # Derive idempotency hash from pre-sanitized input so two submissions differing only by
+        # redacted secrets/PII do not collide, while never persisting raw secrets.
         idempotency_key = build_feedback_idempotency_key(
             incident.organization_id,
             incident.incident_id,
-            payload,
+            raw_payload,
         )
+
+        outcome_check_payload = FeedbackMemoryPayload(
+            organization_id=org_id_str,
+            incident_id=str(incident.incident_id),
+            service_name=redact_for_external(incident.service_name),
+            environment=str(_enum_val(incident.environment)),
+            symptoms=redact_for_external(f"{incident.title}. {incident.description[:400]}"),
+            outcome=str(_enum_val(payload.outcome)),
+            confirmed_root_cause=payload.confirmed_root_cause,
+            successful_fix=payload.successful_fix,
+            failed_fixes=payload.failed_fixes,
+            engineer_notes=payload.engineer_notes,
+        )
+        verified_resolution = is_verified_resolution(outcome_check_payload)
 
         existing_history = self._repo.list_feedback_for_incident(
             incident.incident_id,
             user_id=user_id,
             organization_id=incident.organization_id,
         )
-        feedback_record = next(
-            (fb for fb in reversed(existing_history) if self._matches_feedback(fb, payload)),
-            None,
-        )
+        feedback_record = None
+        for fb in reversed(existing_history):
+            if not self._matches_feedback(fb, payload):
+                continue
+            if payload.retain_in_memory:
+                existing_job = self._repo.get_feedback_retention_job(
+                    organization_id=incident.organization_id,
+                    feedback_id=fb.feedback_id,
+                    user_id=user_id,
+                )
+                if existing_job is not None and existing_job.idempotency_key != idempotency_key:
+                    continue
+            feedback_record = fb
+            break
         is_duplicate_submission = feedback_record is not None
 
         if feedback_record is None:
@@ -500,7 +557,7 @@ class IncidentAgentService:
                 payload=payload,
                 retained_in_memory=False,
             )
-            if _enum_val(payload.outcome) == "resolved":
+            if verified_resolution:
                 self._repo.update_incident_status(
                     incident.incident_id,
                     IncidentStatus.RESOLVED.value,
@@ -597,26 +654,33 @@ class IncidentAgentService:
             except AppError as exc:
                 warnings.append(exc.message)
         else:
+            feedback_payload = outcome_check_payload.model_copy(
+                update={"feedback_id": str(feedback_record.feedback_id)}
+            )
+            verified_resolution = is_verified_resolution(feedback_payload)
             retain_res = self._memory.retain_feedback(
-                FeedbackMemoryPayload(
-                    organization_id=org_id_str,
-                    incident_id=str(incident.incident_id),
-                    service_name=incident.service_name,
-                    environment=str(_enum_val(incident.environment)),
-                    symptoms=f"{incident.title}. {incident.description[:400]}",
-                    outcome=str(_enum_val(payload.outcome)),
-                    confirmed_root_cause=payload.confirmed_root_cause,
-                    successful_fix=payload.successful_fix,
-                    failed_fixes=payload.failed_fixes,
-                    engineer_notes=payload.engineer_notes,
-                ),
+                feedback_payload,
                 document_id=job.hindsight_document_id,
             )
             warnings.extend(retain_res.warnings)
 
             if retain_res.status == MemoryOperationStatus.SUCCESS:
-                persisted_doc_id = retain_res.document_id or job.hindsight_document_id
+                persisted_doc_id = job.hindsight_document_id
                 memory_reference_id = persisted_doc_id
+                ref_summary = (
+                    "Confirmed root cause and remediation feedback retained in Hindsight."
+                    if verified_resolution
+                    else "Unverified engineer observation or failed-fix feedback retained in Hindsight."
+                )
+                ref_metadata: dict[str, Any] = {
+                    "outcome": str(_enum_val(payload.outcome)),
+                    "verified": verified_resolution,
+                    "idempotency_key": idempotency_key,
+                }
+                if retain_res.operation_id:
+                    ref_metadata["hindsight_operation_id"] = retain_res.operation_id
+                elif retain_res.document_id and retain_res.document_id != persisted_doc_id:
+                    ref_metadata["hindsight_operation_id"] = retain_res.document_id
                 try:
                     mem_ref = self._repo.save_memory_reference(
                         organization_id=incident.organization_id,
@@ -625,13 +689,10 @@ class IncidentAgentService:
                         bank_id=bank_id,
                         operation=MemoryOperation.RETAIN.value,
                         hindsight_document_id=persisted_doc_id,
-                        verified=True,
-                        summary="Confirmed root cause and remediation feedback retained in Hindsight.",
+                        verified=verified_resolution,
+                        summary=ref_summary,
                         user_id=user_id,
-                        metadata={
-                            "outcome": str(_enum_val(payload.outcome)),
-                            "idempotency_key": idempotency_key,
-                        },
+                        metadata=ref_metadata,
                     )
                     if memory_reference_id is None:
                         memory_reference_id = str(mem_ref.memory_reference_id)
@@ -715,7 +776,7 @@ class IncidentAgentService:
                 RecallQuery(
                     organization_id=org_id_str,
                     query=query_text,
-                    service_name=incident.service_name,
+                    service_name=redact_for_external(incident.service_name),
                     max_results=5,
                     memory_enabled=True,
                 )
@@ -725,8 +786,12 @@ class IncidentAgentService:
                 RecalledMemoryItem(
                     memory_id=rec.memory_id,
                     incident_ref=rec.incident_ref,
-                    service_name=rec.service_name,
-                    summary=redact_secrets(rec.text)[:400],
+                    service_name=(
+                        redact_for_external(rec.service_name)
+                        if rec.service_name is not None
+                        else None
+                    ),
+                    summary=redact_for_external(rec.text)[:400],
                     outcome=rec.outcome,
                     relevance_score=rec.relevance_score,
                     verified=rec.verified,
@@ -738,13 +803,13 @@ class IncidentAgentService:
                 ReflectQuery(
                     organization_id=org_id_str,
                     query=query_text,
-                    service_name=incident.service_name,
+                    service_name=redact_for_external(incident.service_name),
                     memory_enabled=True,
                 )
             )
             warnings.extend(reflect_res.warnings)
             if reflect_res.insight_text:
-                live_reflect = redact_secrets(reflect_res.insight_text)
+                live_reflect = redact_for_external(reflect_res.insight_text)
 
         return IncidentMemoriesResponse(
             incident_id=incident.incident_id,

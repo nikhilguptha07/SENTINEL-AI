@@ -14,17 +14,32 @@ from memory.schemas import (
     RetainResult,
 )
 
-_VERIFIED_OUTCOMES = {"resolved", "mitigated"}
+_VERIFIED_OUTCOMES = {"resolved"}
 
 
-def _is_verified_resolution(payload: FeedbackMemoryPayload) -> bool:
-    """Return True only when engineer feedback confirms a root cause or successful fix."""
+def is_verified_resolution(payload: FeedbackMemoryPayload) -> bool:
+    """Return True only when FeedbackOutcome is ``resolved`` with confirmed root cause or fix evidence."""
     outcome = payload.outcome.strip().lower()
     has_confirmed_evidence = bool(
         (payload.confirmed_root_cause and payload.confirmed_root_cause.strip())
         or (payload.successful_fix and payload.successful_fix.strip())
     )
     return outcome in _VERIFIED_OUTCOMES and has_confirmed_evidence
+
+
+_is_verified_resolution = is_verified_resolution
+
+
+def resolve_feedback_document_id(
+    payload: FeedbackMemoryPayload,
+    document_id: str | None = None,
+) -> str:
+    """Resolve deterministic Hindsight document_id, preferring explicit/feedback-scoped IDs."""
+    if document_id and document_id.strip():
+        return document_id.strip()
+    if payload.feedback_id and payload.feedback_id.strip():
+        return f"sentinel-fb-{payload.feedback_id.strip()}"
+    return f"sentinel-feedback-{payload.incident_id}"
 
 
 def format_feedback_narrative(
@@ -75,6 +90,15 @@ def _feedback_to_retain_request(
     narrative = format_feedback_narrative(
         payload, is_unverified_ai_suggestion=is_unverified_ai_suggestion
     )
+    metadata = {
+        "incident_id": payload.incident_id,
+        "organization_id": payload.organization_id,
+        "outcome": payload.outcome,
+        "verified": verified_resolution,
+        "has_failed_fixes": bool(payload.failed_fixes),
+    }
+    if payload.feedback_id and payload.feedback_id.strip():
+        metadata["feedback_id"] = payload.feedback_id.strip()
     return RetainRequest(
         organization_id=payload.organization_id,
         incident_id=payload.incident_id,
@@ -88,13 +112,7 @@ def _feedback_to_retain_request(
             f"env:{payload.environment}",
             f"outcome:{payload.outcome}",
         ],
-        metadata={
-            "incident_id": payload.incident_id,
-            "organization_id": payload.organization_id,
-            "outcome": payload.outcome,
-            "verified": verified_resolution,
-            "has_failed_fixes": bool(payload.failed_fixes),
-        },
+        metadata=metadata,
         timestamp=payload.verified_at,
     )
 
@@ -102,17 +120,31 @@ def _feedback_to_retain_request(
 def retain_verified_feedback(
     payload: FeedbackMemoryPayload,
     client: HindsightMemoryClient | None = None,
+    *,
+    document_id: str | None = None,
 ) -> RetainResult:
     """Format verified engineer feedback and pass it to ``retain_incident_memory``."""
-    return process_engineer_feedback(payload, client=client, retain_in_memory=True)
+    return process_engineer_feedback(
+        payload,
+        client=client,
+        retain_in_memory=True,
+        document_id=document_id,
+    )
 
 
 async def aretain_verified_feedback(
     payload: FeedbackMemoryPayload,
     client: HindsightMemoryClient | None = None,
+    *,
+    document_id: str | None = None,
 ) -> RetainResult:
     """Async counterpart of ``retain_verified_feedback``."""
-    return await aprocess_engineer_feedback(payload, client=client, retain_in_memory=True)
+    return await aprocess_engineer_feedback(
+        payload,
+        client=client,
+        retain_in_memory=True,
+        document_id=document_id,
+    )
 
 
 def process_engineer_feedback(
@@ -121,6 +153,7 @@ def process_engineer_feedback(
     *,
     retain_in_memory: bool = True,
     is_unverified_ai_suggestion: bool = False,
+    document_id: str | None = None,
 ) -> RetainResult:
     """Process engineer feedback with epistemic guardrails before retaining to Hindsight."""
     bank_id = build_org_bank_id(payload.organization_id)
@@ -141,7 +174,7 @@ def process_engineer_feedback(
         )
 
     request = _feedback_to_retain_request(payload, is_unverified_ai_suggestion=False)
-    doc_id = f"sentinel-feedback-{payload.incident_id}"
+    doc_id = resolve_feedback_document_id(payload, document_id=document_id)
     return retain_incident_memory(request, client=client, document_id=doc_id, update_mode="replace")
 
 
@@ -151,6 +184,7 @@ async def aprocess_engineer_feedback(
     *,
     retain_in_memory: bool = True,
     is_unverified_ai_suggestion: bool = False,
+    document_id: str | None = None,
 ) -> RetainResult:
     """Async counterpart of ``process_engineer_feedback`` for FastAPI routes."""
     bank_id = build_org_bank_id(payload.organization_id)
@@ -171,7 +205,7 @@ async def aprocess_engineer_feedback(
         )
 
     request = _feedback_to_retain_request(payload, is_unverified_ai_suggestion=False)
-    doc_id = f"sentinel-feedback-{payload.incident_id}"
+    doc_id = resolve_feedback_document_id(payload, document_id=document_id)
     return await aretain_incident_memory(
         request, client=client, document_id=doc_id, update_mode="replace"
     )

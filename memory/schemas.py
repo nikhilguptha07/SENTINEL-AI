@@ -54,6 +54,7 @@ class RetainResult(BaseModel):
     status: MemoryOperationStatus
     bank_id: str
     document_id: str | None = None
+    operation_id: str | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -100,6 +101,7 @@ class FeedbackMemoryPayload(BaseModel):
 
     organization_id: str = Field(min_length=1)
     incident_id: str = Field(min_length=1)
+    feedback_id: str | None = None
     service_name: str = Field(min_length=1)
     environment: str = "production"
     symptoms: str = Field(min_length=1)

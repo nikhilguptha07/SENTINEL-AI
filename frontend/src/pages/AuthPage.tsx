@@ -70,6 +70,7 @@ export function AuthPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("Elena Vance");
+  const [organizationName, setOrganizationName] = useState("");
   const [role, setRole] = useState<"Security Analyst" | "Admin">("Security Analyst");
   const [authState, setAuthState] = useState<GatewayAuthState>(
     user ? "success" : isExpiredRedirect ? "expired" : "idle",
@@ -113,7 +114,12 @@ export function AuthPage() {
     const ok =
       mode === "signin"
         ? await signInWithEmail(email.trim(), password)
-        : await signUpWithEmail(email.trim(), password, fullName.trim() || "Operator");
+        : await signUpWithEmail(
+            email.trim(),
+            password,
+            fullName.trim() || "Operator",
+            organizationName.trim() || undefined,
+          );
     window.clearTimeout(timer);
 
     if (ok) {
@@ -312,17 +318,33 @@ export function AuthPage() {
                 </div>
 
                 {mode === "signup" ? (
-                  <div className="space-y-1.5">
-                    <label htmlFor="auth-fullname" className="text-xs font-medium text-secondary">
-                      Full name
-                    </label>
-                    <Input
-                      id="auth-fullname"
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Elena Vance"
-                    />
-                  </div>
+                  <>
+                    <div className="space-y-1.5">
+                      <label htmlFor="auth-fullname" className="text-xs font-medium text-secondary">
+                        Full name
+                      </label>
+                      <Input
+                        id="auth-fullname"
+                        value={fullName}
+                        onChange={(e) => setFullName(e.target.value)}
+                        placeholder="Elena Vance"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="auth-organization"
+                        className="text-xs font-medium text-secondary"
+                      >
+                        Organization name (optional)
+                      </label>
+                      <Input
+                        id="auth-organization"
+                        value={organizationName}
+                        onChange={(e) => setOrganizationName(e.target.value)}
+                        placeholder="Leave blank for personal workspace"
+                      />
+                    </div>
+                  </>
                 ) : null}
 
                 <Button type="submit" className="w-full" size="lg">

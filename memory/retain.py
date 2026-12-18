@@ -100,21 +100,30 @@ def _format_utc_timestamp(ts: datetime) -> str:
     return aware.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_CONFLICTING_EPISTEMIC_TAGS = {
+    "verified:true",
+    "verified:false",
+    "epistemic:verified",
+    "epistemic:hypothesis",
+}
+
+
 def _normalize_tags(request: RetainRequest) -> list[str]:
-    """Build deterministic, deduplicated tags enforcing verified epistemic status."""
+    """Build deterministic, redacted, deduplicated tags enforcing verified epistemic status."""
+    safe_service = redact_sensitive_text(request.service_name).strip()
+    safe_env = redact_sensitive_text(request.environment).strip()
     raw_tags = [
-        f"service:{request.service_name.strip()}",
-        f"env:{request.environment.strip()}",
+        f"service:{safe_service}",
+        f"env:{safe_env}",
         "verified:true" if request.verified else "verified:false",
+        "epistemic:verified" if request.verified else "epistemic:hypothesis",
     ]
-    if not request.verified:
-        raw_tags.append("epistemic:hypothesis")
 
     for tag in request.tags:
-        cleaned = tag.strip()
+        cleaned = redact_sensitive_text(tag).strip()
         if not cleaned:
             continue
-        if cleaned in {"verified:true", "verified:false"}:
+        if cleaned.lower() in _CONFLICTING_EPISTEMIC_TAGS:
             continue
         raw_tags.append(cleaned)
 
@@ -172,26 +181,29 @@ def _map_retain_response(
     bank_id: str,
     resolved_doc_id: str,
 ) -> RetainResult:
-    """Map an SDK ``RetainResponse`` into ``RetainResult``."""
+    """Map an SDK ``RetainResponse`` into ``RetainResult`` keeping canonical ``document_id`` separate."""
     success = bool(getattr(response, "success", True))
-    operation_id = getattr(response, "operation_id", None)
-    doc_ref = str(operation_id) if operation_id else resolved_doc_id
+    raw_op_id = getattr(response, "operation_id", None)
+    op_id = str(raw_op_id) if raw_op_id else None
     if not success:
         logger.warning(
-            "Hindsight retain returned success=False (bank_id=%s, document_id=%s)",
+            "Hindsight retain returned success=False (bank_id=%s, document_id=%s, operation_id=%s)",
             bank_id,
-            doc_ref,
+            resolved_doc_id,
+            op_id,
         )
         return RetainResult(
             status=MemoryOperationStatus.FAILED,
             bank_id=bank_id,
-            document_id=doc_ref,
+            document_id=resolved_doc_id,
+            operation_id=op_id,
             warnings=["Hindsight retain reported success=False."],
         )
     return RetainResult(
         status=MemoryOperationStatus.SUCCESS,
         bank_id=bank_id,
-        document_id=doc_ref,
+        document_id=resolved_doc_id,
+        operation_id=op_id,
     )
 
 

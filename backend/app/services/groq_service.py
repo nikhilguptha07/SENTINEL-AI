@@ -19,7 +19,11 @@ from groq import (
 from pydantic import BaseModel, Field, ValidationError
 
 from backend.app.core.config import Settings
-from backend.app.core.sanitization import fence_untrusted_text, redact_secrets
+from backend.app.core.sanitization import (
+    fence_untrusted_text,
+    redact_for_external,
+    redact_metadata_dict,
+)
 from backend.app.schemas.common import ActionRiskLevel, ActionSource, Severity
 
 _RISKY_ACTION_PATTERN = re.compile(
@@ -32,8 +36,9 @@ class GroqProviderError(Exception):
     """Safe, secret-free error raised when Groq reasoning fails or is unconfigured."""
 
     def __init__(self, message: str, *, retryable: bool = False) -> None:
-        super().__init__(redact_secrets(message))
-        self.safe_message = redact_secrets(message)
+        safe_message = redact_for_external(message)
+        super().__init__(safe_message)
+        self.safe_message = safe_message
         self.retryable = retryable
 
 
@@ -180,7 +185,7 @@ class GroqIncidentAnalyzer:
         memory_enabled: bool,
     ) -> str:
         sections = [
-            f"Reported service: {redact_secrets(service_name)}",
+            f"Reported service: {redact_for_external(service_name)}",
             f"Environment: {environment}",
             f"Reported severity: {reported_severity or 'unspecified'}",
             f"Memory mode enabled: {str(memory_enabled).lower()}",
@@ -189,7 +194,7 @@ class GroqIncidentAnalyzer:
             fence_untrusted_text("untrusted_error_logs", error_logs, max_chars=12000),
             fence_untrusted_text(
                 "untrusted_metadata",
-                json.dumps(metadata, default=str, ensure_ascii=True),
+                json.dumps(redact_metadata_dict(metadata), default=str, ensure_ascii=True),
                 max_chars=2000,
             ),
         ]
@@ -227,7 +232,7 @@ class GroqIncidentAnalyzer:
             normalized_actions.append(
                 StructuredActionOutput(
                     step=idx,
-                    action=redact_secrets(item.action),
+                    action=redact_for_external(item.action),
                     risk_level=risk_level,
                     source=source,
                 )
@@ -235,9 +240,9 @@ class GroqIncidentAnalyzer:
         ranked_hypotheses = sorted(
             (
                 StructuredHypothesisOutput(
-                    hypothesis=redact_secrets(h.hypothesis),
+                    hypothesis=redact_for_external(h.hypothesis),
                     confidence=h.confidence,
-                    rationale=redact_secrets(h.rationale),
+                    rationale=redact_for_external(h.rationale),
                 )
                 for h in analysis.root_cause_hypotheses
             ),
@@ -246,8 +251,8 @@ class GroqIncidentAnalyzer:
         )
         return analysis.model_copy(
             update={
-                "summary": redact_secrets(analysis.summary),
-                "uncertainty_explanation": redact_secrets(analysis.uncertainty_explanation),
+                "summary": redact_for_external(analysis.summary),
+                "uncertainty_explanation": redact_for_external(analysis.uncertainty_explanation),
                 "root_cause_hypotheses": ranked_hypotheses,
                 "recommended_actions": normalized_actions,
             }
@@ -306,19 +311,19 @@ class GroqIncidentAnalyzer:
 
         try:
             parsed_json = json.loads(raw_content)
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError:
             raise GroqProviderError(
                 "Groq returned malformed JSON output.",
                 retryable=True,
-            ) from exc
+            ) from None
 
         try:
             return StructuredIncidentAnalysis.model_validate(parsed_json)
-        except ValidationError as exc:
+        except ValidationError:
             raise GroqProviderError(
                 "Groq structured response failed schema validation.",
                 retryable=True,
-            ) from exc
+            ) from None
 
     def analyze_incident(
         self,
@@ -389,32 +394,32 @@ class GroqIncidentAnalyzer:
                     model_used=model,
                     warnings=warnings,
                 )
-            except AuthenticationError as exc:
+            except AuthenticationError:
                 raise GroqProviderError(
                     "Groq authentication failed; verify GROQ_API_KEY configuration.",
                     retryable=False,
-                ) from exc
-            except APITimeoutError as exc:
+                ) from None
+            except APITimeoutError:
                 last_error = GroqProviderError(
                     f"Groq request timed out on model '{model}'.",
                     retryable=True,
                 )
                 if idx + 1 >= len(models_to_try):
-                    raise last_error from exc
-            except RateLimitError as exc:
+                    raise last_error from None
+            except RateLimitError:
                 last_error = GroqProviderError(
                     f"Groq rate limit exceeded for model '{model}'.",
                     retryable=True,
                 )
                 if idx + 1 >= len(models_to_try):
-                    raise last_error from exc
-            except APIConnectionError as exc:
+                    raise last_error from None
+            except APIConnectionError:
                 last_error = GroqProviderError(
                     "Unable to reach Groq API service.",
                     retryable=True,
                 )
                 if idx + 1 >= len(models_to_try):
-                    raise last_error from exc
+                    raise last_error from None
             except APIStatusError as exc:
                 status_code = getattr(exc, "status_code", 502)
                 last_error = GroqProviderError(
@@ -422,7 +427,7 @@ class GroqIncidentAnalyzer:
                     retryable=status_code >= 500 or status_code == 404,
                 )
                 if idx + 1 >= len(models_to_try):
-                    raise last_error from exc
+                    raise last_error from None
             except GroqProviderError as exc:
                 last_error = exc
                 if not exc.retryable or idx + 1 >= len(models_to_try):
