@@ -1,0 +1,19 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-ssr/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Local environment secrets (never commit)
+.env
+.env.*
+!.env.example
+
+# Logs, review artifacts & OS files
+*.log
+npm-debug.log*
+review-screenshots/
+.DS_Store
+Thumbs.db

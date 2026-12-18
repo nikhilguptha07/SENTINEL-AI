@@ -1,0 +1,53 @@
+{
+  "$schema": "sentinel-ai-design-tokens/v5",
+  "version": "5.0.0",
+  "identity": "Titanium Intelligence — From Incident to Intelligence",
+  "figmaSourceFile": "https://www.figma.com/design/f53Qk1UAclla7VSFOQDTRv",
+  "figmaStatus": "BLOCKED_MCP_UNAVAILABLE — Local Titanium Intelligence HTML prototype board generated and reviewed at D:/sentinel_ai_blender_assets/design_prototypes/.",
+  "colors": {
+    "dark": {
+      "mainBackground": "#101114",
+      "secondaryBackground": "#16171B",
+      "primarySurface": "#202228",
+      "elevatedSurface": "#292C33",
+      "primaryAccent": "#818CF8",
+      "primaryButtonBackground": "#4F46E5",
+      "titaniumSilver": "#B8BEC9",
+      "textPrimary": "#F4F5F7",
+      "textSecondary": "#A1A7B3",
+      "textMuted": "#858B97",
+      "subtleBorder": "#30333A"
+    },
+    "light": {
+      "mainBackground": "#F5F6F8",
+      "primarySurface": "#FFFFFF",
+      "secondarySurface": "#E9EBF0",
+      "primaryAccent": "#4F46E5",
+      "textPrimary": "#17191F",
+      "textSecondary": "#505766",
+      "subtleBorder": "#DCE0E7"
+    },
+    "semanticStatusOnly": {
+      "critical": { "dark": "#EF4444", "light": "#DC2626" },
+      "high": { "dark": "#F97316", "light": "#C2410C" },
+      "medium": { "dark": "#F59E0B", "light": "#B45309" },
+      "low": { "dark": "#3B82F6", "light": "#1D4ED8" },
+      "resolved": { "dark": "#10B981", "light": "#047857" }
+    }
+  },
+  "typography": {
+    "selectedHeadings": "Space Grotesk",
+    "wordmarkOnly": "Orbitron",
+    "interfaceAndBody": "Inter",
+    "logsAndIds": "JetBrains Mono"
+  },
+  "radiusScale": { "standardPx": 8, "panelPx": 12 },
+  "motion": {
+    "hoverMs": 140,
+    "standardMs": 200,
+    "panelMs": 280,
+    "storyDurationSec": 12.0,
+    "dockDurationSec": 1.05,
+    "logoFormationSec": 3.4
+  }
+}

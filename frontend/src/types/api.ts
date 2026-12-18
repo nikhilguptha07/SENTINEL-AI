@@ -1,0 +1,225 @@
+/**
+ * Shared TypeScript API contracts aligned strictly with docs/API_CONTRACT.md (v1).
+ */
+
+export type Severity = "critical" | "high" | "medium" | "low";
+export type IncidentStatus = "open" | "investigating" | "resolved";
+export type EnvironmentName = "production" | "staging" | "development";
+export type AnalysisStatus = "completed" | "degraded_no_memory" | "failed";
+export type FeedbackOutcome = "resolved" | "partially_resolved" | "unresolved";
+export type ActionRiskLevel = "safe_read_only" | "requires_engineer_approval";
+export type ActionSource = "hindsight_verified_history" | "groq_reasoning" | string;
+
+export interface ApiErrorEnvelope {
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+    request_id?: string;
+  };
+}
+
+export interface HealthChecks {
+  memory_module_importable: boolean;
+  groq_configured: boolean;
+  hindsight_configured: boolean;
+  supabase_configured: boolean;
+}
+
+export interface HealthResponse {
+  status: string;
+  service: string;
+  version: string;
+  environment: string;
+  timestamp: string;
+  checks: HealthChecks;
+}
+
+export interface CreateIncidentRequest {
+  organization_id: string;
+  title: string;
+  service_name: string;
+  environment: EnvironmentName;
+  description: string;
+  error_logs: string;
+  reported_severity?: Severity;
+  metadata?: Record<string, string>;
+}
+
+export interface Incident {
+  incident_id: string;
+  organization_id: string;
+  created_by: string;
+  title: string;
+  service_name: string;
+  environment: EnvironmentName;
+  description: string;
+  error_logs: string;
+  reported_severity: Severity;
+  classified_severity?: Severity;
+  status: IncidentStatus;
+  metadata: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentSummaryItem {
+  incident_id: string;
+  title: string;
+  service_name: string;
+  environment: EnvironmentName;
+  severity: Severity;
+  status: IncidentStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentListResponse {
+  items: IncidentSummaryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RootCauseHypothesis {
+  hypothesis: string;
+  confidence: number;
+  is_verified: boolean;
+  rationale: string;
+}
+
+export interface RecommendedAction {
+  step: number;
+  action: string;
+  risk_level: ActionRiskLevel;
+  source: ActionSource;
+}
+
+export interface RecalledMemory {
+  memory_id: string;
+  incident_ref: string;
+  service_name: string;
+  summary: string;
+  outcome: string;
+  relevance_score: number;
+  verified: boolean;
+  recorded_at: string;
+  failed_fixes?: string[];
+  successful_fix?: string;
+  confirmed_root_cause?: string;
+}
+
+export interface EvidenceReference {
+  type: "hindsight_recall" | "hindsight_reflect" | string;
+  reference_id: string;
+  excerpt: string;
+  timestamp: string;
+}
+
+export interface AnalyzeIncidentRequest {
+  memory_enabled: boolean;
+  include_reflect: boolean;
+  max_recalled_memories?: number;
+}
+
+export interface IncidentAnalysisResponse {
+  analysis_id?: string;
+  incident_id: string;
+  severity: Severity;
+  summary: string;
+  root_cause_hypotheses: RootCauseHypothesis[];
+  recommended_actions: RecommendedAction[];
+  recalled_memories: RecalledMemory[];
+  evidence_references: EvidenceReference[];
+  memory_enabled: boolean;
+  analysis_status: AnalysisStatus;
+  warnings: string[];
+  model_used?: string;
+  created_at?: string;
+}
+
+export interface SubmitFeedbackRequest {
+  analysis_id?: string;
+  outcome: FeedbackOutcome;
+  confirmed_root_cause?: string;
+  successful_fix?: string;
+  failed_fixes: string[];
+  recommendation_helpful: boolean;
+  engineer_notes?: string;
+  retain_in_memory: boolean;
+}
+
+export interface SubmitFeedbackResponse {
+  feedback_id: string;
+  incident_id: string;
+  outcome: FeedbackOutcome;
+  memory_retained: boolean;
+  memory_reference_id: string | null;
+  warnings: string[];
+  created_at: string;
+}
+
+export interface FeedbackRecord extends SubmitFeedbackRequest {
+  feedback_id: string;
+  incident_id: string;
+  memory_retained: boolean;
+  memory_reference_id: string | null;
+  created_at: string;
+}
+
+export interface IncidentDetailResponse extends Incident {
+  latest_analysis: IncidentAnalysisResponse | null;
+  feedback_history: FeedbackRecord[];
+}
+
+export interface MemoryReferenceItem {
+  memory_reference_id: string;
+  operation: "retain" | "recall" | "reflect";
+  hindsight_document_id: string;
+  verified: boolean;
+  summary: string;
+  created_at: string;
+  incident_id?: string;
+  service_name?: string;
+  confirmed_root_cause?: string;
+  successful_fix?: string;
+  failed_fixes?: string[];
+}
+
+export interface IncidentMemoriesResponse {
+  incident_id: string;
+  bank_id: string;
+  items: MemoryReferenceItem[];
+}
+
+export interface DemoCompareRequest {
+  incident_id: string;
+  include_reflect: boolean;
+}
+
+export interface DemoCompareResponse {
+  incident_id: string;
+  without_memory: IncidentAnalysisResponse;
+  with_memory: IncidentAnalysisResponse;
+  observable_differences: {
+    recalled_memory_count: number;
+    evidence_reference_count: number;
+    had_reflection_insight: boolean;
+  };
+  generated_at: string;
+  linked_feedback?: FeedbackRecord[];
+}
+
+export interface OperationalMetricsResponse {
+  organization_id: string;
+  total_incidents: number;
+  resolved_incidents: number;
+  verified_memories_retained: number;
+  severity_breakdown: Record<Severity, number>;
+  helpful_feedback_count: number;
+  total_feedback_count: number;
+  generated_at: string;
+}
+
+export type AdapterMode = "auto" | "live" | "mock";
+export type DataSourceOrigin = "live_backend" | "mock_adapter";
