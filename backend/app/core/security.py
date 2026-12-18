@@ -106,12 +106,12 @@ class SupabaseAuthVerifier:
         try:
             with httpx.Client(timeout=self._timeout, follow_redirects=False) as client:
                 response = client.get(url, headers=headers)
-        except httpx.HTTPError as exc:
+        except httpx.HTTPError:
             raise AppError(
                 status_code=503,
                 code="AUTH_UNAVAILABLE",
                 message="Unable to reach authentication provider.",
-            ) from exc
+            ) from None
 
         if response.status_code in (401, 403):
             raise AppError(
@@ -128,12 +128,12 @@ class SupabaseAuthVerifier:
 
         try:
             data = response.json()
-        except ValueError as exc:
+        except ValueError:
             raise AppError(
                 status_code=503,
                 code="AUTH_UNAVAILABLE",
                 message="Authentication provider returned an invalid response.",
-            ) from exc
+            ) from None
 
         if not isinstance(data, dict):
             raise AppError(
@@ -157,17 +157,17 @@ class SupabaseAuthVerifier:
                     status_code=403,
                     code="FORBIDDEN",
                     message="User account is not permitted to access this resource.",
-                )
+                ) from None
 
         raw_id = data.get("id")
         try:
             user_id = UUID(str(raw_id))
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError):
             raise AppError(
                 status_code=401,
                 code="INVALID_TOKEN",
                 message="Authentication token did not contain a valid user identifier.",
-            ) from exc
+            ) from None
 
         return AuthenticatedUser(
             user_id=user_id,

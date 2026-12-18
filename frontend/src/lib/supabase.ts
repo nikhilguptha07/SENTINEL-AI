@@ -194,23 +194,202 @@ export function clearStoredDemoSession(): void {
   }
 }
 
+export interface SignUpMetadataOptions {
+  fullName: string;
+  organizationName?: string;
+  joinDemoOrg?: boolean;
+  envOverride?: AuthEnvFlags;
+}
+
+export interface SignUpUserMetadata {
+  full_name: string;
+  organization_name?: string;
+  organization_id?: string;
+  is_demo: boolean;
+}
+
+export interface ResolvedSupabaseOrganization {
+  organizationId: string;
+  organizationName?: string;
+  isDemo?: boolean;
+  role?: string;
+}
+
+interface OrganizationEmbedRow {
+  id?: string | null;
+  name?: string | null;
+  is_demo?: boolean | null;
+}
+
+interface MembershipQueryRow {
+  organization_id?: string | null;
+  role?: string | null;
+  organizations?: OrganizationEmbedRow | OrganizationEmbedRow[] | null;
+}
+
+function unwrapOrganizationEmbed(
+  embed: OrganizationEmbedRow | OrganizationEmbedRow[] | null | undefined,
+): OrganizationEmbedRow | null {
+  if (!embed) return null;
+  return Array.isArray(embed) ? (embed[0] ?? null) : embed;
+}
+
+/**
+ * Build auth.signUp user_metadata aligned with the DB handle_new_user() trigger.
+ * Never attaches DEFAULT_DEMO_ORG_ID or is_demo=true for standard production signups.
+ */
+export function buildSignUpMetadata(options: SignUpMetadataOptions): SignUpUserMetadata {
+  const trimmedName = options.fullName.trim();
+  const trimmedOrg = options.organizationName?.trim();
+  const allowDemoJoin =
+    Boolean(options.joinDemoOrg) && isDemoAuthAllowed(options.envOverride);
+
+  const metadata: SignUpUserMetadata = {
+    full_name: trimmedName,
+    is_demo: false,
+  };
+
+  if (trimmedOrg) {
+    metadata.organization_name = trimmedOrg;
+  }
+
+  if (allowDemoJoin) {
+    metadata.organization_id = DEFAULT_DEMO_ORG_ID;
+    metadata.organization_name = trimmedOrg || "SENTINEL Demo Organization";
+    metadata.is_demo = true;
+  }
+
+  return metadata;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORG_PAGE_SIZE = 100;
+const MAX_ORG_PAGES = 10;
+
+export function isUuid(value: string | null | undefined): boolean {
+  return typeof value === "string" && UUID_RE.test(value.trim());
+}
+
+function demoRank(isDemo: boolean | null | undefined): number {
+  if (isDemo === false) return 2;
+  if (isDemo === true) return 0;
+  return 1;
+}
+
+function roleRank(role: string | null | undefined): number {
+  if (role === "owner") return 3;
+  if (role === "admin") return 2;
+  if (role === "member") return 1;
+  return 0;
+}
+
+export async function resolveUserOrganizationFromSupabase(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  userId?: string,
+): Promise<ResolvedSupabaseOrganization | null> {
+  if (typeof client.from !== "function") {
+    return null;
+  }
+  try {
+    const collected: MembershipQueryRow[] = [];
+    let completedAllPages = false;
+    for (let page = 0; page < MAX_ORG_PAGES; page += 1) {
+      let query = client
+        .from("organization_members")
+        .select("organization_id, role, organizations(id, name, is_demo)") as unknown as {
+          eq?: (column: string, value: string) => unknown;
+          order?: (column: string, opts: { ascending: boolean }) => unknown;
+          range?: (from: number, to: number) => Promise<{ data: unknown; error: unknown }>;
+          limit?: (count: number) => Promise<{ data: unknown; error: unknown }>;
+        };
+      if (userId && typeof query.eq === "function") {
+        query = query.eq("user_id", userId) as typeof query;
+      }
+      if (typeof query.order === "function") {
+        query = query.order("organization_id", { ascending: true }) as typeof query;
+      }
+
+      const supportsPaging = typeof query.range === "function";
+      const response = supportsPaging
+        ? await query.range!(page * ORG_PAGE_SIZE, (page + 1) * ORG_PAGE_SIZE - 1)
+        : typeof query.limit === "function"
+          ? await query.limit(ORG_PAGE_SIZE)
+          : { data: null, error: new Error("Query builder missing range/limit") };
+
+      if (response.error || !Array.isArray(response.data)) {
+        console.warn(
+          "[sentinel-auth] Failed to load complete organization memberships; failing closed.",
+        );
+        return null;
+      }
+      collected.push(...(response.data as MembershipQueryRow[]));
+      if (!supportsPaging || response.data.length < ORG_PAGE_SIZE) {
+        completedAllPages = true;
+        break;
+      }
+    }
+
+    if (!completedAllPages) {
+      console.warn(
+        "[sentinel-auth] Organization membership pagination exceeded maximum page limit; failing closed.",
+      );
+      return null;
+    }
+
+    const rows = collected.filter(
+      (row) => typeof row.organization_id === "string" && row.organization_id.trim().length > 0,
+    );
+    if (rows.length === 0) {
+      return null;
+    }
+
+    const ranked = [...rows].sort((a, b) => {
+      const aOrg = unwrapOrganizationEmbed(a.organizations);
+      const bOrg = unwrapOrganizationEmbed(b.organizations);
+      const demoDiff = demoRank(bOrg?.is_demo) - demoRank(aOrg?.is_demo);
+      if (demoDiff !== 0) return demoDiff;
+      const roleDiff = roleRank(b.role) - roleRank(a.role);
+      if (roleDiff !== 0) return roleDiff;
+      return (a.organization_id ?? "").trim().localeCompare((b.organization_id ?? "").trim());
+    });
+
+    const chosen = ranked[0];
+    const org = unwrapOrganizationEmbed(chosen.organizations);
+    const organizationId = chosen.organization_id?.trim() ?? "";
+    if (!organizationId) {
+      return null;
+    }
+
+    return {
+      organizationId,
+      organizationName:
+        typeof org?.name === "string" && org.name.trim() ? org.name.trim() : undefined,
+      isDemo: typeof org?.is_demo === "boolean" ? org.is_demo : undefined,
+      role: typeof chosen.role === "string" ? chosen.role : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function sessionToProfile(session: Session): AuthUserProfile {
   const metadata = session.user.user_metadata ?? {};
+  const rawOrgId =
+    typeof metadata.organization_id === "string" && metadata.organization_id.trim()
+      ? metadata.organization_id.trim()
+      : "";
   return {
     id: session.user.id,
     email: session.user.email ?? "engineer@sentinel.local",
     fullName:
       typeof metadata.full_name === "string" && metadata.full_name.trim()
-        ? metadata.full_name
+        ? metadata.full_name.trim()
         : (session.user.email?.split("@")[0] ?? "SRE Operator"),
-    organizationId:
-      typeof metadata.organization_id === "string" && metadata.organization_id.trim()
-        ? metadata.organization_id
-        : DEFAULT_DEMO_ORG_ID,
+    organizationId: rawOrgId,
     organizationName:
       typeof metadata.organization_name === "string" && metadata.organization_name.trim()
-        ? metadata.organization_name
-        : "SENTINEL Ops Team",
+        ? metadata.organization_name.trim()
+        : "Personal Workspace",
     authSource: "supabase",
     accessToken: session.access_token,
   };

@@ -96,6 +96,6 @@ def require_org_membership(
     repository: IncidentRepository,
     user: AuthenticatedUser,
     organization_id: UUID,
-) -> None:
-    """Enforce tenant membership and valid server-side role or raise ``403 Forbidden``."""
-    require_org_role(repository, user, organization_id, allowed_roles=ALL_ORG_ROLES)
+) -> str:
+    """Enforce tenant membership and return valid server-side role or raise ``403 Forbidden``."""
+    return require_org_role(repository, user, organization_id, allowed_roles=ALL_ORG_ROLES)

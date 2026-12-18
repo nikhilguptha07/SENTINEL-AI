@@ -8,7 +8,14 @@ from uuid import UUID, uuid4
 
 from backend.app.core.config import Settings
 from backend.app.core.errors import AppError
-from backend.app.core.sanitization import redact_secrets
+from backend.app.core.logging import log_audit_event
+from backend.app.core.sanitization import (
+    redact_for_external,
+    redact_metadata_dict,
+    sanitize_analysis_response,
+    sanitize_feedback_create_request,
+    sanitize_incident_create_request,
+)
 from backend.app.schemas.analysis import (
     AnalysisResponse,
     EvidenceReference,
@@ -225,7 +232,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to verify organization membership.") from exc
+            log_audit_event("database.error", operation="get_org_member_role", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to verify organization membership.") from None
 
     def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
         if user_id is None:
@@ -242,22 +250,26 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to load user organizations.") from exc
+            log_audit_event("database.error", operation="get_user_organization_ids", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to load user organizations.") from None
 
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
-        """Verify membership and insert incident (two PostgREST requests, not atomic)."""
+        """Verify membership and insert sanitized incident (two PostgREST requests, not atomic)."""
         self._require_org_member(user_id, payload.organization_id)
+        safe_payload = sanitize_incident_create_request(payload)
         insert_payload: dict[str, Any] = {
-            "organization_id": str(payload.organization_id),
+            "organization_id": str(safe_payload.organization_id),
             "created_by": str(user_id),
-            "title": payload.title,
-            "service_name": payload.service_name,
-            "environment": str(payload.environment),
-            "description": payload.description,
-            "error_logs": payload.error_logs,
-            "reported_severity": str(payload.reported_severity) if payload.reported_severity else None,
+            "title": safe_payload.title,
+            "service_name": safe_payload.service_name,
+            "environment": str(safe_payload.environment),
+            "description": safe_payload.description,
+            "error_logs": safe_payload.error_logs,
+            "reported_severity": (
+                str(safe_payload.reported_severity) if safe_payload.reported_severity else None
+            ),
             "status": IncidentStatus.OPEN.value,
-            "metadata": payload.metadata,
+            "metadata": safe_payload.metadata,
         }
         try:
             res = self._get_client().table("incidents").insert(insert_payload).execute()
@@ -267,7 +279,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to persist incident.") from exc
+            log_audit_event("database.error", operation="create_incident", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to persist incident.") from None
 
     def get_incident(
         self,
@@ -298,7 +311,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to retrieve incident.") from exc
+            log_audit_event("database.error", operation="get_incident", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to retrieve incident.") from None
 
     @staticmethod
     def _build_severity_or_filter(severity: str) -> str:
@@ -372,7 +386,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to list incidents.") from exc
+            log_audit_event("database.error", operation="list_incidents", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to list incidents.") from None
 
     def update_incident_after_analysis(
         self,
@@ -405,7 +420,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to update incident severity.") from exc
+            log_audit_event("database.error", operation="update_incident_after_analysis", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to update incident severity.") from None
 
     def update_incident_status(
         self,
@@ -431,7 +447,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to update incident status.") from exc
+            log_audit_event("database.error", operation="update_incident_status", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to update incident status.") from None
 
     def save_analysis(
         self,
@@ -446,41 +463,43 @@ class SupabaseIncidentRepository:
             organization_id,
             user_id=user_id,
         )
+        safe_analysis = sanitize_analysis_response(analysis)
         row_payload = {
-            "id": str(analysis.analysis_id),
-            "incident_id": str(analysis.incident_id),
+            "id": str(safe_analysis.analysis_id),
+            "incident_id": str(safe_analysis.incident_id),
             "organization_id": str(organization_id),
-            "severity": str(analysis.severity),
-            "summary": analysis.summary,
+            "severity": str(safe_analysis.severity),
+            "summary": safe_analysis.summary,
             "root_cause_hypotheses": [
-                item.model_dump(mode="json") for item in analysis.root_cause_hypotheses
+                item.model_dump(mode="json") for item in safe_analysis.root_cause_hypotheses
             ],
             "recommended_actions": [
-                item.model_dump(mode="json") for item in analysis.recommended_actions
+                item.model_dump(mode="json") for item in safe_analysis.recommended_actions
             ],
             "recalled_memories": [
-                item.model_dump(mode="json") for item in analysis.recalled_memories
+                item.model_dump(mode="json") for item in safe_analysis.recalled_memories
             ],
             "evidence_references": [
-                item.model_dump(mode="json") for item in analysis.evidence_references
+                item.model_dump(mode="json") for item in safe_analysis.evidence_references
             ],
-            "memory_enabled": analysis.memory_enabled,
-            "analysis_status": str(analysis.analysis_status),
-            "warnings": analysis.warnings,
-            "model_used": analysis.model_used,
-            "created_at": analysis.created_at.isoformat()
-            if isinstance(analysis.created_at, datetime)
-            else str(analysis.created_at),
+            "memory_enabled": safe_analysis.memory_enabled,
+            "analysis_status": str(safe_analysis.analysis_status),
+            "warnings": safe_analysis.warnings,
+            "model_used": safe_analysis.model_used,
+            "created_at": safe_analysis.created_at.isoformat()
+            if isinstance(safe_analysis.created_at, datetime)
+            else str(safe_analysis.created_at),
         }
         try:
             res = self._get_client().table("incident_analyses").insert(row_payload).execute()
             if not res.data:
-                return analysis
+                return safe_analysis
             return self._analysis_from_row(res.data[0])
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to persist incident analysis.") from exc
+            log_audit_event("database.error", operation="save_analysis", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to persist incident analysis.") from None
 
     def get_latest_analysis(
         self,
@@ -526,7 +545,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to retrieve incident analysis.") from exc
+            log_audit_event("database.error", operation="get_latest_analysis", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to retrieve incident analysis.") from None
 
     def get_analysis(
         self,
@@ -557,7 +577,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to retrieve analysis.") from exc
+            log_audit_event("database.error", operation="get_analysis", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to retrieve analysis.") from None
 
     def save_feedback(
         self,
@@ -582,17 +603,18 @@ class SupabaseIncidentRepository:
                     code="NOT_FOUND",
                     message="Referenced analysis was not found for this incident.",
                 )
+        safe_payload = sanitize_feedback_create_request(payload)
         row_payload = {
             "incident_id": str(incident_id),
-            "analysis_id": str(payload.analysis_id) if payload.analysis_id else None,
+            "analysis_id": str(safe_payload.analysis_id) if safe_payload.analysis_id else None,
             "organization_id": str(organization_id),
             "submitted_by": str(user_id),
-            "outcome": str(payload.outcome),
-            "confirmed_root_cause": payload.confirmed_root_cause,
-            "successful_fix": payload.successful_fix,
-            "failed_fixes": payload.failed_fixes,
-            "recommendation_helpful": payload.recommendation_helpful,
-            "engineer_notes": payload.engineer_notes,
+            "outcome": str(safe_payload.outcome),
+            "confirmed_root_cause": safe_payload.confirmed_root_cause,
+            "successful_fix": safe_payload.successful_fix,
+            "failed_fixes": safe_payload.failed_fixes,
+            "recommendation_helpful": safe_payload.recommendation_helpful,
+            "engineer_notes": safe_payload.engineer_notes,
             "retained_in_memory": retained_in_memory,
         }
         try:
@@ -603,7 +625,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to save engineer feedback.") from exc
+            log_audit_event("database.error", operation="save_feedback", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to save engineer feedback.") from None
 
     def mark_feedback_memory_retained(
         self,
@@ -628,11 +651,12 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
+            log_audit_event("database.error", operation="mark_feedback_memory_retained", error_type=type(exc).__name__, error=str(exc))
             raise AppError(
                 503,
                 "DATABASE_ERROR",
                 "Failed to reconcile feedback memory retention status.",
-            ) from exc
+            ) from None
 
     def list_feedback_for_incident(
         self,
@@ -661,7 +685,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to list feedback history.") from exc
+            log_audit_event("database.error", operation="list_feedback_for_incident", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to list feedback history.") from None
 
     def save_memory_reference(
         self,
@@ -704,8 +729,8 @@ class SupabaseIncidentRepository:
             "operation": operation,
             "hindsight_document_id": hindsight_document_id,
             "verified": verified,
-            "summary": summary,
-            "metadata": metadata or {},
+            "summary": redact_for_external(summary) if summary is not None else None,
+            "metadata": redact_metadata_dict(metadata),
         }
         try:
             res = self._get_client().table("memory_references").insert(row_payload).execute()
@@ -724,7 +749,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to save memory reference.") from exc
+            log_audit_event("database.error", operation="save_memory_reference", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to save memory reference.") from None
 
     def list_memory_references(
         self,
@@ -764,7 +790,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to list memory references.") from exc
+            log_audit_event("database.error", operation="list_memory_references", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to list memory references.") from None
 
     @staticmethod
     def _is_unique_violation_error(exc: Exception) -> bool:
@@ -969,11 +996,12 @@ class SupabaseIncidentRepository:
                         feedback_id=feedback_id,
                     )
                 if concurrent_job is None:
+                    log_audit_event("database.error", operation="claim_feedback_retention_job_reconcile", error_type=type(insert_exc).__name__, error=str(insert_exc))
                     raise AppError(
                         503,
                         "DATABASE_ERROR",
                         "Failed to reconcile concurrent feedback retention job.",
-                    ) from insert_exc
+                    ) from None
                 return self._claim_existing_retention_job(
                     client=client,
                     job=concurrent_job,
@@ -992,11 +1020,12 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
+            log_audit_event("database.error", operation="claim_feedback_retention_job", error_type=type(exc).__name__, error=str(exc))
             raise AppError(
                 503,
                 "DATABASE_ERROR",
                 "Failed to claim feedback retention job.",
-            ) from exc
+            ) from None
 
     def complete_feedback_retention_job(
         self,
@@ -1070,7 +1099,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to complete retention job.") from exc
+            log_audit_event("database.error", operation="complete_feedback_retention_job", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to complete retention job.") from None
 
     def fail_feedback_retention_job(
         self,
@@ -1092,7 +1122,7 @@ class SupabaseIncidentRepository:
                         "status": RetentionJobStatus.RETRY_PENDING.value,
                         "claim_token": None,
                         "lease_expires_at": None,
-                        "last_error": redact_secrets(error_message)[:500],
+                        "last_error": redact_for_external(error_message)[:500],
                         "updated_at": utc_now().isoformat(),
                     }
                 )
@@ -1113,7 +1143,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to record retryable job failure.") from exc
+            log_audit_event("database.error", operation="fail_feedback_retention_job", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to record retryable job failure.") from None
 
     def get_feedback_retention_job(
         self,
@@ -1139,7 +1170,8 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to load feedback retention job.") from exc
+            log_audit_event("database.error", operation="get_feedback_retention_job", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to load feedback retention job.") from None
 
     def get_metrics(
         self,
@@ -1198,4 +1230,5 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError(503, "DATABASE_ERROR", "Failed to compute organization metrics.") from exc
+            log_audit_event("database.error", operation="get_metrics", error_type=type(exc).__name__, error=str(exc))
+            raise AppError(503, "DATABASE_ERROR", "Failed to compute organization metrics.") from None

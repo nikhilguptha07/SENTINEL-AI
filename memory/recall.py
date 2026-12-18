@@ -78,7 +78,16 @@ def _map_sdk_recall_item(item: Any) -> MemoryRecord:
     tags = [str(t) for t in raw_tags] if raw_tags else []
 
     verified_meta = str(metadata.get("verified", "")).strip().lower()
-    verified = verified_meta == "true" or "verified:true" in tags
+    lower_tags = {t.strip().lower() for t in tags}
+    has_unverified_marker = (
+        verified_meta == "false"
+        or "verified:false" in lower_tags
+        or "epistemic:hypothesis" in lower_tags
+    )
+    verified = (
+        not has_unverified_marker
+        and (verified_meta == "true" or "verified:true" in lower_tags)
+    )
 
     incident_ref = (
         metadata.get("incident_id")
@@ -117,12 +126,17 @@ def _build_recall_kwargs(
 ) -> dict[str, Any]:
     """Construct redacted SDK arguments for Hindsight ``recall`` / ``arecall``."""
     cleaned_query = redact_sensitive_text(query.query).strip()
-    if query.service_name and query.service_name.lower() not in cleaned_query.lower():
-        effective_query = f"[{query.service_name}] {cleaned_query}"
+    cleaned_service = redact_sensitive_text(query.service_name).strip() if query.service_name else ""
+    if cleaned_service and cleaned_service.lower() not in cleaned_query.lower():
+        effective_query = f"[{cleaned_service}] {cleaned_query}"
     else:
         effective_query = cleaned_query
 
-    filter_tags = [t.strip() for t in query.tags if t.strip()]
+    filter_tags = [
+        cleaned_tag
+        for t in query.tags
+        if (cleaned_tag := redact_sensitive_text(t).strip())
+    ]
     if verified_only and "verified:true" not in filter_tags:
         filter_tags.append("verified:true")
 

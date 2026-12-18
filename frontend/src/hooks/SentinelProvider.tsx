@@ -4,6 +4,7 @@ import { PAGE_TO_PATH, PATH_TO_PAGE } from "@/app/routes";
 import { type AppPage, SentinelContext } from "@/hooks/useSentinelStore";
 import {
   type AuthUserProfile,
+  buildSignUpMetadata,
   clearStoredDemoSession,
   createDemoOperatorProfile,
   DEFAULT_DEMO_ORG_ID,
@@ -12,7 +13,9 @@ import {
   isDemoAuthAllowed,
   isMockFallbackAllowed,
   isSupabaseConfigured,
+  isUuid,
   readStoredDemoSession,
+  resolveUserOrganizationFromSupabase,
   sessionToProfile,
   shouldTriggerProtectedFetch,
   writeStoredDemoSession,
@@ -105,6 +108,8 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   selectedIncidentIdRef.current = selectedIncidentId;
 
   const sessionEpochRef = useRef<number>(0);
+  const authOperationIdRef = useRef<number>(0);
+  const lastDashboardKeyRef = useRef<string>("");
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
 
   const service = useMemo(() => {
@@ -114,6 +119,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
   const resetSessionData = useCallback(() => {
     sessionEpochRef.current += 1;
+    lastDashboardKeyRef.current = "";
     refreshInFlightRef.current = null;
     setBackendHealth(null);
     setStatusBanner(null);
@@ -130,6 +136,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
   const handleSessionExpired = useCallback(
     (message = "Your operator session expired or was revoked. Please sign in again.") => {
+      authOperationIdRef.current += 1;
       clearStoredDemoSession();
       const previousAuthSource = userRef.current?.authSource;
       userRef.current = null;
@@ -179,6 +186,31 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const applySupabaseSession = useCallback(
+    async (
+      client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+      session: Parameters<typeof sessionToProfile>[0],
+      isCancelled?: () => boolean,
+    ): Promise<boolean> => {
+      const opId = ++authOperationIdRef.current;
+      const baseProfile = sessionToProfile(session);
+      const resolvedOrg = await resolveUserOrganizationFromSupabase(client, session.user.id);
+      if (isCancelled?.() || opId !== authOperationIdRef.current) {
+        return false;
+      }
+      const hydratedProfile: AuthUserProfile = resolvedOrg
+        ? {
+            ...baseProfile,
+            organizationId: resolvedOrg.organizationId,
+            organizationName: resolvedOrg.organizationName ?? baseProfile.organizationName,
+          }
+        : baseProfile;
+      applyAuthenticatedProfile(hydratedProfile);
+      return true;
+    },
+    [applyAuthenticatedProfile],
+  );
+
   useEffect(() => {
     const client = getSupabaseClient();
     if (!client) {
@@ -189,7 +221,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     let mounted = true;
     client.auth
       .getSession()
-      .then(({ data, error }) => {
+      .then(async ({ data, error }) => {
         if (!mounted) return;
         if (error) {
           clearStoredDemoSession();
@@ -198,12 +230,14 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
           setAuthError(error.message);
         } else if (data.session) {
           clearStoredDemoSession();
-          applyAuthenticatedProfile(sessionToProfile(data.session));
+          await applySupabaseSession(client, data.session, () => !mounted);
         } else {
           const demoProfile = readStoredDemoSession();
           setUser(demoProfile);
         }
-        setAuthLoading(false);
+        if (mounted) {
+          setAuthLoading(false);
+        }
       })
       .catch((err) => {
         if (!mounted) return;
@@ -215,7 +249,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       if (!mounted) return;
       if (session) {
         clearStoredDemoSession();
-        applyAuthenticatedProfile(sessionToProfile(session));
+        void applySupabaseSession(client, session, () => !mounted);
       } else if (userRef.current?.authSource === "supabase") {
         userRef.current = null;
         resetSessionData();
@@ -225,9 +259,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
     return () => {
       mounted = false;
+      authOperationIdRef.current += 1;
       listener.subscription.unsubscribe();
     };
-  }, [applyAuthenticatedProfile, resetSessionData]);
+  }, [applySupabaseSession, resetSessionData]);
 
   const refreshDashboard = useCallback(async () => {
     if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) {
@@ -239,7 +274,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     }
 
     const epoch = sessionEpochRef.current;
-    const orgId = userRef.current?.organizationId;
+    const orgId = userRef.current?.organizationId?.trim() || undefined;
     setLoadingData(true);
     setActionError(null);
 
@@ -255,6 +290,24 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
           !isAuthorizedSession(userRef.current, isDemoAuthAllowed())
         ) {
           return;
+        }
+
+        const activeProfile = userRef.current;
+        const resolvedMetricsOrgId = metricsRes.data.organization_id?.trim();
+        if (
+          activeProfile &&
+          activeProfile.authSource === "supabase" &&
+          !activeProfile.organizationId &&
+          metricsRes.origin === "live_backend" &&
+          isUuid(resolvedMetricsOrgId)
+        ) {
+          const patchedProfile: AuthUserProfile = {
+            ...activeProfile,
+            organizationId: resolvedMetricsOrgId,
+          };
+          lastDashboardKeyRef.current = `${patchedProfile.id}:${patchedProfile.authSource}:${patchedProfile.organizationId}`;
+          userRef.current = patchedProfile;
+          setUser(patchedProfile);
         }
 
         setBackendHealth(healthRes.data);
@@ -321,11 +374,17 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!sessionAuthorized) {
+      lastDashboardKeyRef.current = "";
       if (!authLoading) {
         setLoadingData(false);
       }
       return;
     }
+    const dashboardKey = `${user?.id ?? ""}:${user?.authSource ?? ""}:${user?.organizationId ?? ""}`;
+    if (lastDashboardKeyRef.current === dashboardKey) {
+      return;
+    }
+    lastDashboardKeyRef.current = dashboardKey;
     void refreshDashboard();
   }, [authLoading, refreshDashboard, sessionAuthorized, user?.id, user?.authSource, user?.organizationId]);
 
@@ -364,12 +423,19 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     ): Promise<IncidentDetailResponse | null> => {
       if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return null;
       const epoch = sessionEpochRef.current;
+      const resolvedOrgId =
+        userRef.current?.organizationId?.trim() ||
+        (userRef.current?.authSource === "demo_local" ? DEFAULT_DEMO_ORG_ID : "");
+      if (!resolvedOrgId) {
+        setActionError("Unable to determine your organization ID. Refresh your session and try again.");
+        return null;
+      }
       setActionLoading(true);
       setActionError(null);
       try {
         const createdRes = await service.createIncident({
           ...payload,
-          organization_id: userRef.current?.organizationId ?? DEFAULT_DEMO_ORG_ID,
+          organization_id: resolvedOrgId,
         });
         if (epoch !== sessionEpochRef.current) return null;
         const detail = await loadIncidentDetail(createdRes.data.incident_id);
@@ -483,16 +549,21 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       }
       if (data.session) {
         clearStoredDemoSession();
-        applyAuthenticatedProfile(sessionToProfile(data.session));
-        return true;
+        return applySupabaseSession(client, data.session);
       }
       return false;
     },
-    [applyAuthenticatedProfile],
+    [applySupabaseSession],
   );
 
   const signUpWithEmail = useCallback(
-    async (email: string, password: string, fullName: string): Promise<boolean> => {
+    async (
+      email: string,
+      password: string,
+      fullName: string,
+      organizationName?: string,
+      joinDemoOrg?: boolean,
+    ): Promise<boolean> => {
       setAuthError(null);
       setSessionExpired(false);
       const client = getSupabaseClient();
@@ -500,15 +571,16 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         setAuthError("Supabase public keys are not configured in frontend/.env.");
         return false;
       }
+      const metadata = buildSignUpMetadata({
+        fullName,
+        organizationName,
+        joinDemoOrg,
+      });
       const { data, error } = await client.auth.signUp({
         email,
         password,
         options: {
-          data: {
-            full_name: fullName,
-            organization_id: DEFAULT_DEMO_ORG_ID,
-            organization_name: "SENTINEL Ops Team",
-          },
+          data: metadata,
         },
       });
       if (error) {
@@ -517,13 +589,12 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       }
       if (data.session) {
         clearStoredDemoSession();
-        applyAuthenticatedProfile(sessionToProfile(data.session));
-        return true;
+        return applySupabaseSession(client, data.session);
       }
       setAuthError("Check your email inbox to confirm your Supabase account.");
       return false;
     },
-    [applyAuthenticatedProfile],
+    [applySupabaseSession],
   );
 
   const continueInDemoMode = useCallback(
@@ -532,6 +603,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         setAuthError("Local demo authentication is disabled in production or restricted builds.");
         return false;
       }
+      authOperationIdRef.current += 1;
       const demoProfile = createDemoOperatorProfile(email, roleLabel);
       writeStoredDemoSession(demoProfile);
       applyAuthenticatedProfile(demoProfile);
@@ -542,6 +614,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    authOperationIdRef.current += 1;
     clearStoredDemoSession();
     const client = getSupabaseClient();
     if (client) {

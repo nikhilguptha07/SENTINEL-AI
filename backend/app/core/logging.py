@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from backend.app.core.sanitization import redact_secrets
+from backend.app.core.sanitization import is_sensitive_metadata_key, redact_for_external
 
 _SENSITIVE_FIELD_KEYS = {
     "password",
@@ -26,6 +26,10 @@ _SENSITIVE_FIELD_KEYS = {
     "groq_api_key",
     "hindsight_api_key",
     "supabase_service_role_key",
+    "service_role_key",
+    "private_key",
+    "phone",
+    "client_ip",
 }
 
 
@@ -34,7 +38,7 @@ class _RedactingFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         rendered = super().format(record)
-        return redact_secrets(rendered)
+        return redact_for_external(rendered)
 
 
 class _RedactingFilter(logging.Filter):
@@ -42,35 +46,46 @@ class _RedactingFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = redact_secrets(record.msg)
+            record.msg = redact_for_external(record.msg)
         if record.args:
             if isinstance(record.args, tuple):
                 record.args = tuple(
-                    redact_secrets(arg) if isinstance(arg, str) else arg
+                    redact_for_external(arg) if isinstance(arg, str) else arg
                     for arg in record.args
                 )
             elif isinstance(record.args, dict):
                 record.args = {
-                    k: redact_secrets(v) if isinstance(v, str) else v
+                    k: redact_for_external(v) if isinstance(v, str) else v
                     for k, v in record.args.items()
                 }
         if isinstance(record.exc_text, str):
-            record.exc_text = redact_secrets(record.exc_text)
+            record.exc_text = redact_for_external(record.exc_text)
         return True
 
 
+_MAX_AUDIT_ERROR_LENGTH = 300
+
+
 def _sanitize_audit_value(key: str, value: Any) -> Any:
-    if key.lower() in _SENSITIVE_FIELD_KEYS:
+    if key.lower() in _SENSITIVE_FIELD_KEYS or is_sensitive_metadata_key(key):
         return "[REDACTED]"
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return redact_secrets(value)
+        redacted = redact_for_external(value)
+        if key.lower() == "error" and len(redacted) > _MAX_AUDIT_ERROR_LENGTH:
+            return redacted[:_MAX_AUDIT_ERROR_LENGTH]
+        return redacted
     if isinstance(value, dict):
         return {str(k): _sanitize_audit_value(str(k), v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_sanitize_audit_value(key, item) for item in value]
-    return redact_secrets(str(value))
+    if isinstance(value, (set, frozenset)):
+        return sorted((_sanitize_audit_value(key, item) for item in value), key=str)
+    redacted = redact_for_external(str(value))
+    if key.lower() == "error" and len(redacted) > _MAX_AUDIT_ERROR_LENGTH:
+        return redacted[:_MAX_AUDIT_ERROR_LENGTH]
+    return redacted
 
 
 def get_audit_logger() -> logging.Logger:
@@ -96,7 +111,7 @@ def log_audit_event(event: str, **fields: Any) -> None:
             key: _sanitize_audit_value(key, value)
             for key, value in fields.items()
         }
-        payload = {"event": redact_secrets(event), **safe_fields}
+        payload = {"event": redact_for_external(event), **safe_fields}
         get_audit_logger().info(json.dumps(payload, sort_keys=True, default=str))
     except Exception:
         # Audit logging failures must never break incident processing.

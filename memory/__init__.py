@@ -13,7 +13,9 @@ from memory.feedback import (
     aprocess_engineer_feedback,
     aretain_verified_feedback,
     format_feedback_narrative,
+    is_verified_resolution,
     process_engineer_feedback,
+    resolve_feedback_document_id,
     retain_verified_feedback,
 )
 from memory.health import MemoryHealthStatus, acheck_memory_health, check_memory_health
@@ -66,11 +68,13 @@ __all__ = [
     "format_feedback_narrative",
     "format_incident_narrative",
     "initialize_memory_client",
+    "is_verified_resolution",
     "process_engineer_feedback",
     "recall_similar_incidents",
     "redact_metadata",
     "redact_sensitive_text",
     "reflect_incident_patterns",
+    "resolve_feedback_document_id",
     "retain_incident_memory",
     "retain_structured_incident",
     "retain_verified_feedback",

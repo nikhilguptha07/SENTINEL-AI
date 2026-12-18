@@ -41,7 +41,13 @@ export interface SentinelContextValue {
   authError: string | null;
   sessionExpired: boolean;
   signInWithEmail: (email: string, password: string) => Promise<boolean>;
-  signUpWithEmail: (email: string, password: string, fullName: string) => Promise<boolean>;
+  signUpWithEmail: (
+    email: string,
+    password: string,
+    fullName: string,
+    organizationName?: string,
+    joinDemoOrg?: boolean,
+  ) => Promise<boolean>;
   continueInDemoMode: (email?: string, roleLabel?: string) => boolean;
   signOut: () => Promise<void>;
   adapterMode: AdapterMode;

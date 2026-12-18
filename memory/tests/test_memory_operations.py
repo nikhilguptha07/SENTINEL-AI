@@ -129,7 +129,8 @@ def test_retain_redacts_secrets_and_enforces_hypothesis_tags() -> None:
     )
 
     assert result.status == MemoryOperationStatus.SUCCESS
-    assert result.document_id == "op-123"
+    assert result.document_id == "sentinel-inc-inc-42-incident_response"
+    assert result.operation_id == "op-123"
     sent = mock_sdk.retain.call_args.kwargs
     assert "topsecret" not in sent["content"]
     assert "gsk_1234567890" not in sent["content"]
@@ -640,3 +641,120 @@ def test_real_sdk_sync_lifecycle_against_local_server_no_unclosed_warnings() -> 
         server.shutdown()
         server.server_close()
 
+
+
+def test_feedback_retention_threads_feedback_and_document_ids_and_redacts_secrets() -> None:
+    from memory.feedback import retain_verified_feedback
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _capture_retain(**kwargs: object) -> SimpleNamespace:
+        captured_calls.append(kwargs)
+        return SimpleNamespace(success=True, operation_id="op-thread-1")
+
+    mock_sdk = MagicMock()
+    mock_sdk.retain.side_effect = _capture_retain
+    client = _make_configured_client(mock_sdk)
+
+    sb_secret = "sb_secret_" + "feedbackLeak1234567890ab"
+    payload = FeedbackMemoryPayload(
+        organization_id="org-thread",
+        incident_id="inc-101",
+        feedback_id="fb-555",
+        service_name="auth-service",
+        symptoms="Login failures from 203.0.113.42",
+        outcome="resolved",
+        confirmed_root_cause=f"Leaked {sb_secret} reported by +1-415-555-0199",
+        successful_fix="Rotated key and removed debug dump from 192.168.10.5",
+        failed_fixes=["Restarted pod"],
+        engineer_notes="Verified by SRE oncall +91 98765 43210",
+    )
+
+    res_default_doc = process_engineer_feedback(payload, client=client)
+    assert res_default_doc.status == MemoryOperationStatus.SUCCESS
+    assert captured_calls[-1]["document_id"] == "sentinel-fb-fb-555"
+    retained_meta = captured_calls[-1]["metadata"]
+    assert isinstance(retained_meta, dict)
+    assert retained_meta["feedback_id"] == "fb-555"
+
+    retained_content = str(captured_calls[-1]["content"])
+    assert sb_secret not in retained_content
+    assert "415-555-0199" not in retained_content
+    assert "98765 43210" not in retained_content
+    assert "203.0.113.42" not in retained_content
+    assert "192.168.10.5" not in retained_content
+    assert "[REDACTED_SUPABASE_SECRET]" in retained_content
+
+    retain_verified_feedback(payload, client=client, document_id="sentinel-fb-override-9")
+    assert captured_calls[-1]["document_id"] == "sentinel-fb-override-9"
+
+    legacy_payload = FeedbackMemoryPayload(
+        organization_id="org-thread",
+        incident_id="inc-legacy-7",
+        service_name="billing-service",
+        symptoms="Latency spike",
+        outcome="resolved",
+        confirmed_root_cause="Missing index",
+        successful_fix="Added composite index",
+    )
+    retain_verified_feedback(legacy_payload, client=client)
+    assert captured_calls[-1]["document_id"] == "sentinel-feedback-inc-legacy-7"
+
+
+def test_conflicting_epistemic_tags_and_recall_fail_closed_and_mitigated_unverified() -> None:
+    from memory.feedback import is_verified_resolution
+
+    mock_sdk = MagicMock()
+    mock_sdk.retain.return_value = SimpleNamespace(success=False, operation_id="op-fail-77")
+    client = _make_configured_client(mock_sdk)
+    sb_secret = "sb_secret_" + "tagLeakValue1234567890"
+
+    res = retain_incident_memory(
+        RetainRequest(
+            organization_id="org-epi",
+            incident_id="inc-epi-1",
+            service_name=f"svc-{sb_secret}",
+            environment="production",
+            content="Unverified hypothesis",
+            verified=False,
+            tags=["epistemic:verified", "verified:true", f"note:{sb_secret}"],
+        ),
+        client=client,
+    )
+    assert res.status == MemoryOperationStatus.FAILED
+    assert res.document_id == "sentinel-inc-inc-epi-1-incident_response"
+    assert res.operation_id == "op-fail-77"
+    sent = mock_sdk.retain.call_args.kwargs
+    assert "epistemic:verified" not in sent["tags"]
+    assert "verified:true" not in sent["tags"]
+    assert "epistemic:hypothesis" in sent["tags"]
+    assert "verified:false" in sent["tags"]
+    assert sb_secret not in str(sent["tags"])
+    assert sb_secret not in str(sent["metadata"])
+
+    mock_sdk.recall.return_value = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="mem-conflict-1",
+                text="Conflicting markers",
+                metadata={"verified": "false"},
+                tags=["verified:true", "epistemic:verified"],
+            )
+        ]
+    )
+    recalled = recall_similar_incidents(
+        RecallQuery(organization_id="org-epi", query="conflict", memory_enabled=True),
+        client=client,
+    )
+    assert recalled.memories[0].verified is False
+
+    mitigated_payload = FeedbackMemoryPayload(
+        organization_id="org-epi",
+        incident_id="inc-mit",
+        service_name="auth",
+        symptoms="503",
+        outcome="mitigated",
+        confirmed_root_cause="Temporary throttle",
+        successful_fix="Scaled replicas",
+    )
+    assert is_verified_resolution(mitigated_payload) is False

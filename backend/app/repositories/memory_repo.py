@@ -8,7 +8,12 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from backend.app.core.errors import AppError
-from backend.app.core.sanitization import redact_secrets
+from backend.app.core.sanitization import (
+    redact_for_external,
+    sanitize_analysis_response,
+    sanitize_feedback_create_request,
+    sanitize_incident_create_request,
+)
 from backend.app.schemas.analysis import AnalysisResponse
 from backend.app.schemas.common import (
     IncidentStatus,
@@ -101,20 +106,21 @@ class InMemoryIncidentRepository:
 
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
         self._require_org_member(user_id, payload.organization_id)
+        safe_payload = sanitize_incident_create_request(payload)
         now = utc_now()
         incident = IncidentResponse(
             incident_id=uuid4(),
-            organization_id=payload.organization_id,
+            organization_id=safe_payload.organization_id,
             created_by=user_id,
-            title=payload.title,
-            service_name=payload.service_name,
-            environment=payload.environment,
-            description=payload.description,
-            error_logs=payload.error_logs,
-            reported_severity=payload.reported_severity,
+            title=safe_payload.title,
+            service_name=safe_payload.service_name,
+            environment=safe_payload.environment,
+            description=safe_payload.description,
+            error_logs=safe_payload.error_logs,
+            reported_severity=safe_payload.reported_severity,
             classified_severity=None,
             status=IncidentStatus.OPEN,
-            metadata=dict(payload.metadata),
+            metadata=dict(safe_payload.metadata),
             created_at=now,
             updated_at=now,
         )
@@ -258,12 +264,13 @@ class InMemoryIncidentRepository:
                     code="NOT_FOUND",
                     message="Incident not found in target organization.",
                 )
-            self._analyses[analysis.analysis_id] = analysis
-            self._analysis_orgs[analysis.analysis_id] = organization_id
-            self._analyses_by_incident.setdefault(analysis.incident_id, []).append(
-                analysis.analysis_id
+            safe_analysis = sanitize_analysis_response(analysis)
+            self._analyses[safe_analysis.analysis_id] = safe_analysis
+            self._analysis_orgs[safe_analysis.analysis_id] = organization_id
+            self._analyses_by_incident.setdefault(safe_analysis.incident_id, []).append(
+                safe_analysis.analysis_id
             )
-        return analysis
+        return safe_analysis
 
     def get_latest_analysis(
         self,
@@ -341,15 +348,16 @@ class InMemoryIncidentRepository:
                         code="NOT_FOUND",
                         message="Referenced analysis was not found for this incident.",
                     )
+            safe_payload = sanitize_feedback_create_request(payload)
             record = FeedbackRecordItem(
                 feedback_id=uuid4(),
-                analysis_id=payload.analysis_id,
-                outcome=payload.outcome,
-                confirmed_root_cause=payload.confirmed_root_cause,
-                successful_fix=payload.successful_fix,
-                failed_fixes=list(payload.failed_fixes),
-                recommendation_helpful=payload.recommendation_helpful,
-                engineer_notes=payload.engineer_notes,
+                analysis_id=safe_payload.analysis_id,
+                outcome=safe_payload.outcome,
+                confirmed_root_cause=safe_payload.confirmed_root_cause,
+                successful_fix=safe_payload.successful_fix,
+                failed_fixes=list(safe_payload.failed_fixes),
+                recommendation_helpful=safe_payload.recommendation_helpful,
+                engineer_notes=safe_payload.engineer_notes,
                 retained_in_memory=retained_in_memory,
                 created_at=utc_now(),
             )
@@ -437,7 +445,7 @@ class InMemoryIncidentRepository:
                 operation=MemoryOperation(operation),
                 hindsight_document_id=hindsight_document_id,
                 verified=verified,
-                summary=summary,
+                summary=redact_for_external(summary) if summary is not None else None,
                 created_at=utc_now(),
             )
             self._memory_refs_by_incident.setdefault(incident_id, []).append(item)
@@ -621,7 +629,7 @@ class InMemoryIncidentRepository:
                     "status": RetentionJobStatus.RETRY_PENDING.value,
                     "claim_token": None,
                     "lease_expires_at": None,
-                    "last_error": redact_secrets(error_message)[:500],
+                    "last_error": redact_for_external(error_message)[:500],
                     "updated_at": utc_now(),
                 }
             )

@@ -1450,3 +1450,985 @@ def test_supabase_concurrent_expired_retention_job_reclaim_cas_race(
     assert retry_job.claim_token == winner_token
     assert retry_job.claimed_by_worker == "worker-1"
     assert retry_job.attempt_count == 2
+
+
+def test_phase1_feedback_verified_flag_matches_resolution_outcome(
+    memory_repo: InMemoryIncidentRepository,
+    user_id: UUID,
+    org_id: UUID,
+) -> None:
+    from app.services.memory_adapter import MockMemoryAdapter
+
+    mem = MockMemoryAdapter()
+    agent = IncidentAgentService(
+        repository=memory_repo,
+        memory_adapter=mem,
+        groq_analyzer=GroqIncidentAnalyzer(
+            settings=Settings(GROQ_API_KEY="dummy-key"),
+            client=FakeGroqSDKClient(),  # type: ignore[arg-type]
+        ),
+    )
+
+    def _new_incident(title: str):
+        return memory_repo.create_incident(
+            user_id,
+            IncidentCreateRequest(
+                organization_id=org_id,
+                title=title,
+                service_name="payment-service",
+                environment=Environment.PRODUCTION,
+                description="Hikari pool timeouts",
+                error_logs="ERROR HikariPool-1 timeout",
+                reported_severity=Severity.HIGH,
+            ),
+        )
+
+    # 1. unresolved -> MUST stay verified=False in both DB memory_references and MockMemoryAdapter
+    inc_unresolved = _new_incident("Unresolved outage")
+    fb_unresolved = agent.process_feedback(
+        inc_unresolved,
+        user_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.UNRESOLVED,
+            confirmed_root_cause="Suspected connection leak (still broken)",
+            successful_fix="Attempted restart",
+            retain_in_memory=True,
+        ),
+    )
+    assert fb_unresolved.memory_retained is True
+    refs_unresolved = memory_repo.list_memory_references(inc_unresolved.incident_id, user_id=user_id)
+    assert len(refs_unresolved) == 1
+    assert refs_unresolved[0].verified is False
+
+    # 2. partially_resolved -> MUST stay verified=False in DB and MockMemoryAdapter
+    inc_partial = _new_incident("Partially resolved outage")
+    fb_partial = agent.process_feedback(
+        inc_partial,
+        user_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.PARTIALLY_RESOLVED,
+            confirmed_root_cause="Pool size bumped temporarily",
+            successful_fix="Increased pool max",
+            retain_in_memory=True,
+        ),
+    )
+    assert fb_partial.memory_retained is True
+    refs_partial = memory_repo.list_memory_references(inc_partial.incident_id, user_id=user_id)
+    assert len(refs_partial) == 1
+    assert refs_partial[0].verified is False
+
+    # 3. resolved without confirmed root cause & fix -> MUST stay verified=False
+    inc_incomplete = _new_incident("Resolved without fix note")
+    agent.process_feedback(
+        inc_incomplete,
+        user_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause="   ",
+            successful_fix=None,
+            engineer_notes="No root cause or remediation confirmed yet.",
+            retain_in_memory=True,
+        ),
+    )
+    refs_incomplete = memory_repo.list_memory_references(inc_incomplete.incident_id, user_id=user_id)
+    assert len(refs_incomplete) == 1
+    assert refs_incomplete[0].verified is False
+
+    # 4. resolved WITH confirmed root cause AND fix -> verified=True in DB and MockMemoryAdapter
+    inc_verified = _new_incident("Verified resolved outage")
+    agent.process_feedback(
+        inc_verified,
+        user_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause="Unclosed DB transaction in checkout worker",
+            successful_fix="Wrapped checkout cursor with explicit context manager",
+            retain_in_memory=True,
+        ),
+    )
+    refs_verified = memory_repo.list_memory_references(inc_verified.incident_id, user_id=user_id)
+    assert len(refs_verified) == 1
+    assert refs_verified[0].verified is True
+
+    stored_by_inc = {
+        entry.incident_ref: entry
+        for entry in mem._banks.get(mem.bank_id_for_org(str(org_id)), [])
+    }
+    assert stored_by_inc[str(inc_unresolved.incident_id)].verified is False
+    assert "epistemic:hypothesis" in stored_by_inc[str(inc_unresolved.incident_id)].tags
+    assert "verified:false" in stored_by_inc[str(inc_unresolved.incident_id)].tags
+    assert stored_by_inc[str(inc_partial.incident_id)].verified is False
+    assert "epistemic:hypothesis" in stored_by_inc[str(inc_partial.incident_id)].tags
+    assert stored_by_inc[str(inc_incomplete.incident_id)].verified is False
+    assert stored_by_inc[str(inc_verified.incident_id)].verified is True
+    assert "verified:true" in stored_by_inc[str(inc_verified.incident_id)].tags
+
+
+def test_phase2_hindsight_adapter_threads_document_id_and_feedback_id(
+    user_id: UUID,
+    org_id: UUID,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.services.memory_adapter import HindsightMemoryAdapter
+    from memory.client import HindsightMemoryClient
+    from memory.schemas import FeedbackMemoryPayload
+
+    captured_retain: list[dict[str, object]] = []
+
+    def _retain(**kwargs: object) -> SimpleNamespace:
+        captured_retain.append(kwargs)
+        return SimpleNamespace(success=True, operation_id="op-hindsight-9876")
+
+    fake_supa = FakeSupabaseClient()
+    fake_supa.tables["organization_members"] = [
+        {"id": str(uuid4()), "organization_id": str(org_id), "user_id": str(user_id), "role": "admin"}
+    ]
+    supa_repo = SupabaseIncidentRepository(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+        ),
+        client=fake_supa,
+    )
+
+    mock_sdk = MagicMock()
+    mock_sdk.retain.side_effect = _retain
+    hindsight_client = HindsightMemoryClient(
+        api_key="hsk_" + "testkey1234567890abcd",
+        base_url="http://127.0.0.1:9999",
+    )
+    hindsight_client._client = mock_sdk
+    adapter = HindsightMemoryAdapter(
+        settings=Settings(HINDSIGHT_API_KEY="hsk_" + "testkey1234567890abcd"),
+        client=hindsight_client,
+    )
+    agent = IncidentAgentService(
+        repository=supa_repo,
+        memory_adapter=adapter,
+        groq_analyzer=GroqIncidentAnalyzer(
+            settings=Settings(GROQ_API_KEY="dummy-key"),
+            client=FakeGroqSDKClient(),  # type: ignore[arg-type]
+        ),
+    )
+
+    inc = supa_repo.create_incident(
+        user_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title="Doc ID alignment outage",
+            service_name="checkout-service",
+            environment=Environment.PRODUCTION,
+            description="Connection pool saturation under load",
+            error_logs="ERROR HikariPool-1 timeout",
+            reported_severity=Severity.CRITICAL,
+        ),
+    )
+    fb = agent.process_feedback(
+        inc,
+        user_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause="Missing connection timeout guard",
+            successful_fix="Configured statement_timeout=3000ms",
+            retain_in_memory=True,
+        ),
+    )
+
+    expected_doc_id = build_feedback_document_id(fb.feedback_id)
+    assert captured_retain[-1]["document_id"] == expected_doc_id
+    assert captured_retain[-1]["metadata"]["feedback_id"] == str(fb.feedback_id)  # type: ignore[index]
+
+    job = supa_repo.get_feedback_retention_job(
+        organization_id=org_id,
+        feedback_id=fb.feedback_id,
+        user_id=user_id,
+    )
+    assert job is not None
+    assert job.hindsight_document_id == expected_doc_id
+
+    refs = supa_repo.list_memory_references(inc.incident_id, user_id=user_id)
+    assert len(refs) == 1
+    assert refs[0].hindsight_document_id == expected_doc_id
+    assert refs[0].verified is True
+    persisted_ref_row = fake_supa.tables["memory_references"][0]
+    assert persisted_ref_row["hindsight_document_id"] == expected_doc_id
+    assert persisted_ref_row["verified"] is True
+    assert persisted_ref_row["metadata"]["hindsight_operation_id"] == "op-hindsight-9876"
+
+    direct_payload = FeedbackMemoryPayload(
+        organization_id=str(org_id),
+        incident_id=str(inc.incident_id),
+        feedback_id="direct-99",
+        service_name="checkout-service",
+        symptoms="Timeout",
+        outcome="resolved",
+        confirmed_root_cause="Lock contention",
+        successful_fix="Indexed foreign key",
+    )
+    adapter.retain_feedback(direct_payload, document_id="sentinel-fb-explicit-42")
+    assert captured_retain[-1]["document_id"] == "sentinel-fb-explicit-42"
+
+
+def test_phase3_secrets_and_pii_redacted_across_logs_database_and_hindsight(
+    user_id: UUID,
+    org_id: UUID,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import json
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.core.logging import log_audit_event
+    from app.services.memory_adapter import HindsightMemoryAdapter
+    from memory.client import HindsightMemoryClient
+
+    sb_token = "sb_secret_" + "testTokenValue1234567890"
+    groq_token = "gsk_" + "testGroqKey1234567890abcd"
+    hsk_token = "hsk_" + "testHskKey1234567890"
+    bearer_token = "Bearer " + "eyJ" + "header1234567.payload1234567.sig1234567"
+    phone_num = "+1-415-555-0199"
+    ipv4_addr = "203.0.113.42"
+
+    fake_supa = FakeSupabaseClient()
+    fake_supa.tables["organization_members"] = [
+        {"id": str(uuid4()), "organization_id": str(org_id), "user_id": str(user_id), "role": "admin"}
+    ]
+    supa_repo = SupabaseIncidentRepository(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+        ),
+        client=fake_supa,
+    )
+
+    inc = supa_repo.create_incident(
+        user_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title=f"Leak via {sb_token}",
+            service_name="auth-gateway",
+            environment=Environment.PRODUCTION,
+            description=f"Caller {phone_num} hit {ipv4_addr} using {bearer_token}",
+            error_logs=f"groq={groq_token} hindsight={hsk_token} supabase={sb_token}",
+            reported_severity=Severity.CRITICAL,
+            metadata={"api_token": sb_token, "client_ip": ipv4_addr},
+        ),
+    )
+
+    persisted_incidents_blob = json.dumps(fake_supa.tables["incidents"])
+    for raw_sensitive in (sb_token, groq_token, hsk_token, bearer_token, "415-555-0199"):
+        assert raw_sensitive not in persisted_incidents_blob
+    # metadata.client_ip is redacted in DB; forensic network indicator in description stays restricted to admins.
+    assert fake_supa.tables["incidents"][0]["metadata"]["client_ip"] == "[REDACTED]"
+    assert ipv4_addr in fake_supa.tables["incidents"][0]["description"]
+    assert "[REDACTED_SUPABASE_SECRET]" in persisted_incidents_blob
+    assert "[REDACTED_GROQ_KEY]" in persisted_incidents_blob
+    assert "[REDACTED_HINDSIGHT_KEY]" in persisted_incidents_blob
+
+    captured_hindsight: list[dict[str, object]] = []
+
+    def _capture(**kwargs: object) -> SimpleNamespace:
+        captured_hindsight.append(kwargs)
+        return SimpleNamespace(success=True, operation_id="op-redact-1")
+
+    mock_sdk = MagicMock()
+    mock_sdk.retain.side_effect = _capture
+    hindsight_client = HindsightMemoryClient(
+        api_key="hsk_" + "testkey1234567890abcd",
+        base_url="http://127.0.0.1:9999",
+    )
+    hindsight_client._client = mock_sdk
+    adapter = HindsightMemoryAdapter(
+        settings=Settings(HINDSIGHT_API_KEY="hsk_" + "testkey1234567890abcd"),
+        client=hindsight_client,
+    )
+    agent = IncidentAgentService(
+        repository=supa_repo,
+        memory_adapter=adapter,
+        groq_analyzer=GroqIncidentAnalyzer(
+            settings=Settings(GROQ_API_KEY="dummy-key"),
+            client=FakeGroqSDKClient(),  # type: ignore[arg-type]
+        ),
+    )
+    agent.process_feedback(
+        inc,
+        user_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause=f"Config dumped {sb_token} to stderr for {ipv4_addr}",
+            successful_fix=f"Rotations triggered by oncall {phone_num} replacing {groq_token}",
+            failed_fixes=[f"Tried replaying {bearer_token}"],
+            engineer_notes=f"Incident contact: {phone_num}, key={hsk_token}",
+            retain_in_memory=True,
+        ),
+    )
+
+    feedback_blob = json.dumps(fake_supa.tables["incident_feedback"])
+    mem_ref_blob = json.dumps(fake_supa.tables["memory_references"])
+    hindsight_blob = json.dumps(captured_hindsight)
+    for blob in (feedback_blob, mem_ref_blob, hindsight_blob):
+        for raw_sensitive in (sb_token, groq_token, hsk_token, bearer_token, "415-555-0199", ipv4_addr):
+            assert raw_sensitive not in blob
+
+    with caplog.at_level(logging.INFO, logger="sentinel.audit"):
+        log_audit_event(
+            "security.redaction.test",
+            service_role_key=sb_token,
+            phone=phone_num,
+            client_ip=ipv4_addr,
+            detail=f"Attempted leak {groq_token} and {hsk_token}",
+        )
+    for raw_sensitive in (sb_token, groq_token, hsk_token, "415-555-0199", ipv4_addr):
+        assert raw_sensitive not in caplog.text
+
+
+def test_security_review_high_and_medium_regressions(
+    user_id: UUID,
+    org_id: UUID,
+) -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from backend.app.api.deps import get_repository
+    from backend.app.core.logging import _sanitize_audit_value
+    from backend.app.core.sanitization import (
+        build_forensic_evidence,
+        redact_for_external,
+        redact_metadata_dict,
+    )
+    from backend.app.core.security import AuthenticatedUser, get_current_user
+    from backend.app.main import create_app
+    from backend.app.schemas.analysis import (
+        AnalysisResponse,
+        AnalyzeIncidentRequest,
+        EvidenceReference,
+        RecalledMemoryItem,
+        RecommendedAction,
+        RootCauseHypothesis,
+    )
+    from backend.app.schemas.common import ActionRiskLevel, ActionSource, AnalysisStatus, EvidenceType
+    from backend.app.services.memory_adapter import MockMemoryAdapter
+    from fastapi.testclient import TestClient
+    from memory.schemas import MemoryRecord
+
+    sb_token = "sb_secret_" + "serviceNameLeak123456"
+    trunc_pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\ntruncated"
+
+    # H1 + H2 + M1: truncated PEM, quoted secrets, prefixed secrets, URL with '@' in password, IPv6, prefixed IPv4
+    raw_text = (
+        f'{trunc_pem}\n'
+        'password="my super secret pass" password=\'single quoted secret\' '
+        'api_key: "secret with spaces" service_role_key="role with spaces" '
+        'db_password=mysecretval MY_API_KEY=rawval123 authorization: raw-token-no-scheme '
+        'postgres://user:p@ssword@db:5432/app '
+        'ip_10.0.0.15 host-203.0.113.42 v6=2001:db8::1 '
+        'err_415-555-0199 call 4155550199'
+    )
+    ext = redact_for_external(raw_text)
+    for leaked in (
+        "MIIEvQIBADANBgkqhkiG9w0BAQE",
+        "my super secret pass",
+        "single quoted secret",
+        "secret with spaces",
+        "role with spaces",
+        "mysecretval",
+        "rawval123",
+        "raw-token-no-scheme",
+        "p@ssword",
+        "@ssword",
+        "10.0.0.15",
+        "203.0.113.42",
+        "2001:db8::1",
+        "415-555-0199",
+        "4155550199",
+    ):
+        assert leaked not in ext
+
+    # JSON log string keeps valid JSON syntax after redaction
+    json_log = json.dumps({"password": "my super secret pass", "note": "ok"})
+    parsed_log = json.loads(redact_for_external(json_log))
+    assert parsed_log["password"] == "[REDACTED]"
+
+    # H3: tuple, set, auth/authorization/api-key markers, and nested audit-log keys
+    meta = redact_metadata_dict(
+        {
+            "notes": ({"api_key": "raw123"}, {"client_ip": "203.0.113.42"}),
+            "tags": {"authorization: raw-auth-val", "clean"},
+            "auth": "myrawauth",
+            "authorization": "rawauthval",
+            "x_api-key": "rawkey123",
+            "headers": {"Authorization": "raw-header-token"},
+            "author": "elena",
+            "pipeline": "core-api",
+        }
+    )
+    for leaked in ("raw123", "203.0.113.42", "raw-auth-val", "myrawauth", "rawauthval", "rawkey123", "raw-header-token"):
+        assert leaked not in json.dumps(meta)
+    assert meta["author"] == "elena"
+    assert meta["pipeline"] == "core-api"
+
+    audit_nested = _sanitize_audit_value(
+        "details",
+        {"nested_api_key": "raw123", "x_authorization": "raw", "service_role": "raw", "user_password": "raw"},
+    )
+    assert audit_nested == {
+        "nested_api_key": "[REDACTED]",
+        "x_authorization": "[REDACTED]",
+        "service_role": "[REDACTED]",
+        "user_password": "[REDACTED]",
+    }
+
+    # H4: forensic evidence representation preserves versions, CIDR, IMDS, telemetry IDs
+    forensic = build_forensic_evidence(
+        "PostgreSQL 15.4.1.0 subnet 10.0.0.0/24 imds=169.254.169.254 "
+        "span_id=1234567890123 commit=1234567890123456 request_id=1234-5678-9012-3456 "
+        "error_code=1.2.3.4 peer=203.0.113.42 key=" + sb_token
+    )
+    assert sb_token not in forensic.canonical_forensic
+    assert "203.0.113.42" in forensic.canonical_forensic
+    assert "203.0.113.42" not in forensic.redacted_display
+    assert forensic.redaction_applied is True
+    for preserved in (
+        "PostgreSQL 15.4.1.0",
+        "10.0.0.0/24",
+        "169.254.169.254",
+        "span_id=1234567890123",
+        "commit=1234567890123456",
+        "request_id=1234-5678-9012-3456",
+        "error_code=1.2.3.4",
+    ):
+        assert preserved in forensic.canonical_forensic
+        assert preserved in forensic.redacted_display
+
+    # H5: service_name and save_analysis() defense-in-depth sanitization
+    mem_repo = InMemoryIncidentRepository()
+    admin_id = uuid4()
+    member_id = uuid4()
+    mem_repo.add_membership(admin_id, org_id, role="admin")
+    mem_repo.add_membership(member_id, org_id, role="member")
+
+    inc = mem_repo.create_incident(
+        admin_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title="Forensic test outage",
+            service_name=f"svc-{sb_token}",
+            environment=Environment.PRODUCTION,
+            description="Client hit 203.0.113.42 during deploy",
+            error_logs="ERROR timeout peer=203.0.113.42 key=" + sb_token,
+            reported_severity=Severity.HIGH,
+        ),
+    )
+    assert sb_token not in inc.service_name
+    assert sb_token not in inc.error_logs
+    assert "203.0.113.42" in inc.error_logs
+
+    # Role-gated forensic visibility via API: admin sees peer IP, member gets redacted_display
+    app = create_app()
+    active_user = {"user": AuthenticatedUser(user_id=admin_id)}
+    app.dependency_overrides[get_repository] = lambda: mem_repo
+    app.dependency_overrides[get_current_user] = lambda: active_user["user"]
+    client = TestClient(app)
+
+    admin_detail = client.get(f"/api/v1/incidents/{inc.incident_id}")
+    assert admin_detail.status_code == 200
+    assert "203.0.113.42" in admin_detail.json()["error_logs"]
+
+    active_user["user"] = AuthenticatedUser(user_id=member_id)
+    member_detail = client.get(f"/api/v1/incidents/{inc.incident_id}")
+    assert member_detail.status_code == 200
+    assert "203.0.113.42" not in member_detail.json()["error_logs"]
+    assert "[REDACTED_IP]" in member_detail.json()["error_logs"]
+
+    saved_analysis = mem_repo.save_analysis(
+        org_id,
+        AnalysisResponse(
+            analysis_id=uuid4(),
+            incident_id=inc.incident_id,
+            severity=Severity.HIGH,
+            summary=f"Leak {sb_token} from 203.0.113.42",
+            root_cause_hypotheses=[
+                RootCauseHypothesis(
+                    hypothesis=f"Hyp {sb_token}",
+                    confidence=0.5,
+                    is_verified=False,
+                    rationale=f"Rat 203.0.113.42",
+                )
+            ],
+            recommended_actions=[
+                RecommendedAction(
+                    step=1,
+                    action=f"Rotate {sb_token}",
+                    risk_level=ActionRiskLevel.REQUIRES_ENGINEER_APPROVAL,
+                    source=ActionSource.GROQ_REASONING,
+                )
+            ],
+            recalled_memories=[
+                RecalledMemoryItem(
+                    memory_id="mem-1",
+                    service_name=f"svc-{sb_token}",
+                    summary=f"Mem 203.0.113.42 {sb_token}",
+                    verified=False,
+                )
+            ],
+            evidence_references=[
+                EvidenceReference(
+                    type=EvidenceType.LOG_SIGNATURE,
+                    reference_id="log_1",
+                    excerpt=f"Exc {sb_token} 203.0.113.42",
+                    timestamp=inc.created_at,
+                )
+            ],
+            memory_enabled=True,
+            analysis_status=AnalysisStatus.COMPLETED,
+            warnings=[f"Warn {sb_token} 203.0.113.42"],
+            model_used="openai/gpt-oss-120b",
+            created_at=inc.created_at,
+        ),
+        user_id=admin_id,
+    )
+    analysis_blob = saved_analysis.model_dump_json()
+    assert sb_token not in analysis_blob
+    assert "203.0.113.42" not in analysis_blob
+
+    # M4: mixed RECALL batch is verified=False and never stores memory_id in hindsight_document_id
+    mem_adapter = MockMemoryAdapter()
+    bank = mem_adapter.bank_id_for_org(str(org_id))
+    mem_adapter._banks[bank] = [
+        MemoryRecord(
+            memory_id="mem-verified-1",
+            incident_ref="inc-v",
+            service_name=inc.service_name,
+            text="timeout verified fix",
+            verified=True,
+            tags=["verified:true", "epistemic:verified"],
+        ),
+        MemoryRecord(
+            memory_id="mem-unverified-2",
+            incident_ref="inc-u",
+            service_name=inc.service_name,
+            text="timeout unverified note",
+            verified=False,
+            tags=["verified:false", "epistemic:hypothesis"],
+        ),
+    ]
+    agent = IncidentAgentService(
+        repository=mem_repo,
+        memory_adapter=mem_adapter,
+        groq_analyzer=GroqIncidentAnalyzer(
+            settings=Settings(GROQ_API_KEY="dummy-key"),
+            client=FakeGroqSDKClient(),  # type: ignore[arg-type]
+        ),
+    )
+    agent.analyze_incident(
+        inc,
+        AnalyzeIncidentRequest(memory_enabled=True, include_reflect=False),
+        user_id=admin_id,
+        persist=True,
+    )
+    recall_refs = [
+        r for r in mem_repo.list_memory_references(inc.incident_id, user_id=admin_id) if r.operation == "recall"
+    ]
+    assert len(recall_refs) == 1
+    assert recall_refs[0].verified is False
+    assert recall_refs[0].hindsight_document_id is None
+
+    # M4: resolved feedback without root cause/fix must NOT auto-close incident
+    agent.process_feedback(
+        inc,
+        admin_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause=None,
+            successful_fix=None,
+            engineer_notes="Checking later",
+            retain_in_memory=False,
+        ),
+    )
+    refreshed_inc = mem_repo.get_incident(inc.incident_id, user_id=admin_id)
+    assert refreshed_inc is not None and refreshed_inc.status != "resolved"
+
+    # M6: distinct secret-bearing feedback submissions do NOT collide on idempotency key
+    fb_a = agent.process_feedback(
+        inc,
+        admin_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause="Rotated key=" + "sb_secret_" + "firstSecret123456",
+            successful_fix="Done",
+            retain_in_memory=True,
+        ),
+    )
+    fb_b = agent.process_feedback(
+        inc,
+        admin_id,
+        FeedbackCreateRequest(
+            outcome=FeedbackOutcome.RESOLVED,
+            confirmed_root_cause="Rotated key=" + "sb_secret_" + "secondSecret98765",
+            successful_fix="Done",
+            retain_in_memory=True,
+        ),
+    )
+    assert fb_a.feedback_id != fb_b.feedback_id
+    job_a = mem_repo.get_feedback_retention_job(organization_id=org_id, feedback_id=fb_a.feedback_id, user_id=admin_id)
+    job_b = mem_repo.get_feedback_retention_job(organization_id=org_id, feedback_id=fb_b.feedback_id, user_id=admin_id)
+    assert job_a is not None and job_b is not None
+    assert job_a.idempotency_key != job_b.idempotency_key
+
+    # M6: AppError sanitizes str(exc) and nested details; Supabase repo breaks raw exception chains
+    err = AppError(500, "TEST", f"Leak {sb_token}", details={"api_key": sb_token, "nested": {"client_ip": "203.0.113.42"}})
+    assert sb_token not in str(err)
+    assert sb_token not in json.dumps(err.details)
+    assert "203.0.113.42" not in json.dumps(err.details)
+
+    broken_client = MagicMock()
+    broken_client.table.side_effect = RuntimeError(f"PostgREST failed with {sb_token}")
+    broken_supa = SupabaseIncidentRepository(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+        ),
+        client=broken_client,
+    )
+    with pytest.raises(AppError) as db_exc:
+        broken_supa.get_user_organization_ids(admin_id)
+    assert db_exc.value.__cause__ is None
+    assert db_exc.value.__suppress_context__ is True
+    assert sb_token not in str(db_exc.value)
+
+
+def test_final_review_defect_regressions_role_pem_redaction_audit_and_chaining(
+    org_id: UUID,
+) -> None:
+    import json
+    import logging
+    from io import StringIO
+    from unittest.mock import MagicMock
+
+    import httpx
+    from backend.app.api.deps import get_repository
+    from backend.app.core.logging import get_audit_logger, log_audit_event
+    from backend.app.core.sanitization import redact_for_external
+    from backend.app.core.security import AuthenticatedUser, SupabaseAuthVerifier, get_current_user
+    from backend.app.main import create_app
+    from backend.app.schemas.common import Environment, Severity
+    from backend.app.schemas.incidents import IncidentCreateRequest
+    from backend.app.services.incident_agent import IncidentAgentService
+    from backend.app.services.memory_adapter import MemoryAdapter
+    from fastapi.testclient import TestClient
+
+    # 1. POST /api/v1/incidents returns canonical forensic indicators to owner/admin and redacted to member
+    repo = InMemoryIncidentRepository()
+    owner_id, admin_id, member_id, other_org_id = uuid4(), uuid4(), uuid4(), uuid4()
+    repo.add_membership(owner_id, org_id, role="owner")
+    repo.add_membership(admin_id, org_id, role="admin")
+    repo.add_membership(member_id, org_id, role="member")
+    repo.add_membership(owner_id, other_org_id, role="member")
+
+    app = create_app()
+    active_user = {"user": AuthenticatedUser(user_id=owner_id)}
+    app.dependency_overrides[get_repository] = lambda: repo
+    app.dependency_overrides[get_current_user] = lambda: active_user["user"]
+    client = TestClient(app)
+
+    sb_token = "sb_secret_" + "postCreateLeak12345"
+    create_body = {
+        "organization_id": str(org_id),
+        "title": "Edge outage 203.0.113.42",
+        "service_name": "edge-gw-203.0.113.42",
+        "environment": "production",
+        "description": "Traffic spike from 203.0.113.42 during rollout",
+        "error_logs": f"ERROR peer=203.0.113.42 PostgreSQL 15.4.1.0 key={sb_token}",
+        "reported_severity": "high",
+    }
+
+    # Owner receives canonical forensic IP in error_logs/description, never raw secret, and external-redacted service_name
+    owner_res = client.post("/api/v1/incidents", json=create_body)
+    assert owner_res.status_code == 201
+    owner_json = owner_res.json()
+    assert "203.0.113.42" in owner_json["error_logs"]
+    assert "203.0.113.42" in owner_json["description"]
+    assert "PostgreSQL 15.4.1.0" in owner_json["error_logs"]
+    assert sb_token not in owner_json["error_logs"]
+    assert "203.0.113.42" not in owner_json["service_name"]
+    assert "203.0.113.42" not in owner_json["title"]
+
+    # Admin receives canonical forensic indicators
+    active_user["user"] = AuthenticatedUser(user_id=admin_id)
+    admin_res = client.post("/api/v1/incidents", json=create_body)
+    assert admin_res.status_code == 201
+    assert "203.0.113.42" in admin_res.json()["error_logs"]
+    assert "203.0.113.42" in admin_res.json()["description"]
+
+    # Ordinary member receives redacted indicators
+    active_user["user"] = AuthenticatedUser(user_id=member_id)
+    member_res = client.post("/api/v1/incidents", json=create_body)
+    assert member_res.status_code == 201
+    member_json = member_res.json()
+    assert "203.0.113.42" not in member_json["error_logs"]
+    assert "[REDACTED_IP]" in member_json["error_logs"]
+    assert "203.0.113.42" not in member_json["description"]
+    assert "203.0.113.42" not in member_json["service_name"]
+
+    # Legacy stored row with IP in service_name is redacted on GET /api/v1/incidents for member and mixed-role multi-org
+    inc_id = UUID(owner_json["incident_id"])
+    with repo._lock:
+        repo._incidents[inc_id] = repo._incidents[inc_id].model_copy(
+            update={"service_name": "legacy-203.0.113.42", "title": "Legacy 203.0.113.42"}
+        )
+
+    member_list = client.get("/api/v1/incidents", params={"organization_id": str(org_id)})
+    assert member_list.status_code == 200
+    assert "203.0.113.42" not in json.dumps(member_list.json()["items"])
+
+    # Owner in org_id gets unredacted list item when scoped to org_id, redacted when mixed with other_org_id (member)
+    active_user["user"] = AuthenticatedUser(user_id=owner_id)
+    owner_scoped_list = client.get("/api/v1/incidents", params={"organization_id": str(org_id)})
+    assert owner_scoped_list.status_code == 200
+    assert any(item["service_name"] == "legacy-203.0.113.42" for item in owner_scoped_list.json()["items"])
+
+    mixed_list = client.get("/api/v1/incidents")
+    assert mixed_list.status_code == 200
+    assert "203.0.113.42" not in json.dumps(mixed_list.json()["items"])
+
+    # 2. Truncated encrypted PEM, JSON-escaped PEM, and short inline base64
+    pem_prefix = "-----BEGIN "
+    proc_pem = (
+        f"{pem_prefix}RSA PRIVATE KEY-----\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: AES-128-CBC,ABC123\n\n"
+        "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8"
+    )
+    comment_pem = (
+        f"{pem_prefix}PRIVATE KEY-----\n"
+        "Comment: sensitive-user-comment\n"
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK"
+    )
+    json_pem = '{"k":"' + f"{pem_prefix}PRIVATE KEY-----\\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK" + '"}'
+    inline_pem = f"{pem_prefix}EC PRIVATE KEY----- MIIEowIBAA next=ok\n2026-12-18T10:00:00Z ERROR boom\npassword=\"secret\""
+
+    for raw, forbidden in (
+        (proc_pem, ("Proc-Type", "AES-128-CBC", "MIIEow")),
+        (comment_pem, ("sensitive-user-comment", "MIIEvg")),
+        (json_pem, ("MIIEvg",)),
+        (inline_pem, ("MIIEow", "secret")),
+    ):
+        red = redact_for_external(raw)
+        for token in forbidden:
+            assert token not in red
+    assert json.loads(redact_for_external(json_pem))["k"] == "[REDACTED_PRIVATE_KEY]"
+    inline_red = redact_for_external(inline_pem)
+    assert "next=ok" in inline_red
+    assert "2026-12-18T10:00:00Z" in inline_red
+    assert 'password="[REDACTED]"' in inline_red
+
+    # 3. Escaped quotes, new KV names, query ?token=, empty-user URL, short Bearer/Basic, no false positives
+    cases = (
+        ('password="foo\\"bar baz secret123"', "secret123"),
+        ("password='foo\\'bar baz secret123'", "secret123"),
+        ("service_role=raw_role_secret", "raw_role_secret"),
+        ("db_dsn=raw_dsn_secret", "raw_dsn_secret"),
+        ("connection_string=raw_conn_secret", "raw_conn_secret"),
+        ("token=raw_bare_token_99", "raw_bare_token_99"),
+        ("https://api.example.com/hook?token=raw_q_tok&env=prod", "raw_q_tok"),
+        ("redis://:redispass123@localhost:6379/0", "redispass123"),
+        ("Authorization: Bearer abc123", "abc123"),
+        ("Authorization: Basic abcd", "abcd"),
+        ("prefix_" + sb_token, sb_token),
+    )
+    for raw, leaked in cases:
+        assert leaked not in redact_for_external(raw)
+    assert "&env=prod" in redact_for_external("https://api.example.com/hook?token=raw_q_tok&env=prod")
+    assert redact_for_external("tokenizer=bpe tokens=1500 token_count=42") == "tokenizer=bpe tokens=1500 token_count=42"
+
+    # 4. Central audit log redact-before-truncate across index 300 + Supabase repo passes full str(exc)
+    gsk_token = "gsk_" + "12345678901234567890"
+    buf = StringIO()
+    logger = get_audit_logger()
+    handler = logging.StreamHandler(buf)
+    logger.addHandler(handler)
+    try:
+        log_audit_event("database.error", operation="concat", error=("x" * 288) + sb_token)
+        log_audit_event("database.error", operation="spaced", error=("x " * 142) + gsk_token)
+
+        broken_client = MagicMock()
+        broken_client.table.side_effect = RuntimeError(("e " * 144) + sb_token)
+        broken_supa = SupabaseIncidentRepository(
+            settings=Settings(
+                SUPABASE_URL="https://demo-project.supabase.co",
+                SUPABASE_SERVICE_ROLE_KEY="service-role-test",
+            ),
+            client=broken_client,
+        )
+        with pytest.raises(AppError):
+            broken_supa.get_user_organization_ids(owner_id)
+    finally:
+        logger.removeHandler(handler)
+    logged = buf.getvalue()
+    assert "sb_secret_" not in logged
+    assert "gsk_" not in logged
+    for line in logged.strip().splitlines():
+        assert len(json.loads(line)["error"]) <= 300
+
+    # 5. IncidentAgentService passes redacted service_name into RecallQuery and ReflectQuery
+    captured: list[tuple[str, str | None]] = []
+
+    class CapturingMemoryAdapter:
+        def bank_id_for_org(self, organization_id: str) -> str:
+            return f"sentinel-{organization_id}"
+
+        def recall(self, query: Any) -> Any:
+            captured.append(("recall", query.service_name))
+            from memory.schemas import MemoryOperationStatus, RecallResult
+            return RecallResult(status=MemoryOperationStatus.SUCCESS, bank_id="b", memories=[])
+
+        def reflect(self, query: Any) -> Any:
+            captured.append(("reflect", query.service_name))
+            from memory.schemas import MemoryOperationStatus, ReflectResult
+            return ReflectResult(status=MemoryOperationStatus.SUCCESS, bank_id="b", insight_text=None)
+
+        def retain_feedback(self, payload: Any, *, document_id: str | None = None) -> Any:
+            raise NotImplementedError
+
+    raw_legacy_inc = repo.create_incident(
+        owner_id,
+        IncidentCreateRequest(
+            organization_id=org_id,
+            title="Legacy service check",
+            service_name="svc-ok",
+            environment=Environment.PRODUCTION,
+            description="Checking recall and reflect redaction",
+            error_logs="ERROR timeout",
+            reported_severity=Severity.MEDIUM,
+        ),
+    ).model_copy(update={"service_name": f"svc-203.0.113.42-{sb_token}"})
+    cap_adapter: MemoryAdapter = CapturingMemoryAdapter()  # type: ignore[assignment]
+    agent = IncidentAgentService(
+        repository=repo,
+        memory_adapter=cap_adapter,
+        groq_analyzer=GroqIncidentAnalyzer(
+            settings=Settings(GROQ_API_KEY="dummy-key"),
+            client=FakeGroqSDKClient(),  # type: ignore[arg-type]
+        ),
+    )
+    agent.get_incident_memories(raw_legacy_inc, user_id=owner_id, refresh=True)
+    assert len(captured) == 2
+    for _, svc in captured:
+        assert svc is not None
+        assert "203.0.113.42" not in svc
+        assert sb_token not in svc
+
+    # 7. SupabaseAuthVerifier breaks raw exception chains on HTTP, JSON, banned_until, and UUID errors
+    verifier = SupabaseAuthVerifier(
+        settings=Settings(
+            SUPABASE_URL="https://demo-project.supabase.co",
+            SUPABASE_ANON_KEY="anon-key-for-unit-test",
+        )
+    )
+    for exc_factory, expected_code in (
+        (lambda: httpx.ConnectError("http://internal?token=raw-secret"), "AUTH_UNAVAILABLE"),
+        (lambda: None, "AUTH_UNAVAILABLE"),
+        (lambda: "bad-ban", "FORBIDDEN"),
+        (lambda: "bad-uuid", "INVALID_TOKEN"),
+    ):
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        mode = exc_factory()
+        if isinstance(mode, Exception):
+            fake_client = MagicMock()
+            fake_client.__enter__.return_value.get.side_effect = mode
+        else:
+            fake_client = MagicMock()
+            fake_client.__enter__.return_value.get.return_value = fake_resp
+            if mode is None:
+                fake_resp.json.side_effect = ValueError("raw-secret-json")
+            elif mode == "bad-ban":
+                fake_resp.json.return_value = {"id": str(owner_id), "banned_until": "not-a-date"}
+            else:
+                fake_resp.json.return_value = {"id": "not-a-uuid"}
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(httpx, "Client", lambda *a, **kw: fake_client)
+            with pytest.raises(AppError) as auth_exc:
+                verifier.verify_token("dummy-jwt")
+        assert auth_exc.value.code == expected_code
+        assert auth_exc.value.__cause__ is None
+        assert auth_exc.value.__suppress_context__ is True
+
+
+def test_quoted_authorization_tokens_and_concatenated_provider_prefixes() -> None:
+    import json
+    import logging
+    from io import StringIO
+
+    from backend.app.core.logging import get_audit_logger, log_audit_event
+    from backend.app.core.sanitization import redact_for_external
+
+    # Fix 1: quoted and unquoted Authorization Bearer/Basic tokens, idempotency, and JSON safety
+    assert redact_for_external('Authorization: Bearer "abc123"') == 'Authorization: Bearer "[REDACTED]"'
+    assert redact_for_external("Authorization: Basic 'abcd'") == "Authorization: Basic '[REDACTED]'"
+    assert redact_for_external("Authorization: Bearer abc123") == "Authorization: Bearer [REDACTED]"
+    assert redact_for_external("Authorization: Basic abcd") == "Authorization: Basic [REDACTED]"
+    assert (
+        redact_for_external('Authorization: Bearer "abc123" status=ok')
+        == 'Authorization: Bearer "[REDACTED]" status=ok'
+    )
+    for already_redacted in (
+        'Authorization: Bearer "[REDACTED]"',
+        "Authorization: Basic '[REDACTED]'",
+        "Authorization: Bearer [REDACTED_TOKEN]",
+        'Authorization: "Bearer [REDACTED_TOKEN]"',
+    ):
+        assert redact_for_external(already_redacted) == already_redacted
+
+    json_payload = '{"authorization": "Bearer \\"abc123\\"", "ok": true}'
+    parsed = json.loads(redact_for_external(json_payload))
+    assert parsed == {"authorization": 'Bearer "[REDACTED]"', "ok": True}
+
+    json_plain = '{"authorization": "Bearer abc123", "ok": true}'
+    assert json.loads(redact_for_external(json_plain)) == {
+        "authorization": "Bearer [REDACTED]",
+        "ok": True,
+    }
+
+    # Fix 2: concatenated provider prefixes (ghp_, AKIA, sk-, eyJ) and audit-log boundary >300 chars
+    ghp_tok = "ghp_" + "12345678901234567890"
+    akia_tok = "AKIA" + "IOSFODNN7EXAMPLE"
+    sk_tok = "sk-" + "12345678901234567890"
+    jwt_tok = "eyJ" + "hbGciOiJIUzI1NiJ9.abcdefghijkl.xyz987654321"
+    for label, tok, marker in (
+        ("ghp", ghp_tok, "ghp_"),
+        ("akia", akia_tok, "AKIA"),
+        ("sk", sk_tok, "sk-"),
+        ("jwt", jwt_tok, "eyJ"),
+    ):
+        red = redact_for_external(f"prefix_{tok}")
+        assert marker not in red, f"{label} leaked in {red!r}"
+
+    buf = StringIO()
+    logger = get_audit_logger()
+    handler = logging.StreamHandler(buf)
+    logger.addHandler(handler)
+    try:
+        for op, pad, tok in (
+            ("ghp_after_300", 305, ghp_tok),
+            ("akia_after_300", 305, akia_tok),
+            ("sk_after_300", 305, sk_tok),
+            ("jwt_after_300", 305, jwt_tok),
+            ("ghp_span_300", 290, ghp_tok),
+            ("akia_span_300", 290, akia_tok),
+            ("sk_span_300", 290, sk_tok),
+            ("jwt_span_300", 290, jwt_tok),
+        ):
+            log_audit_event("database.error", operation=op, error=("x" * pad) + tok)
+    finally:
+        logger.removeHandler(handler)
+    lines = buf.getvalue().strip().splitlines()
+    assert len(lines) == 8
+    for line in lines:
+        error_val = json.loads(line)["error"]
+        assert len(error_val) <= 300
+        for marker in ("ghp_", "AKIA", "sk-", "eyJ"):
+            assert marker not in error_val
